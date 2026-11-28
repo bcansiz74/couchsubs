@@ -203,6 +203,11 @@ public final class RegionWatcher {
     private var states: [String: State] = [:]
     private var lastPass: Int?
     private var phoneSession: PhoneRegionSession?
+    /// Açık telefonun kutusu (kareye oranla): bu alanda başka yolların okuduğu satırlar atılır (`PhoneShield`, #1443).
+    /// Telefon kapalıyken nil.
+    var phoneShield: CropRegion?
+    /// Telefonun bu açılışında satırları bastırıldığı günlüğe yazılan alanlar.
+    private var shieldLogged = Set<String>()
     /// Telefonun açılışları arasında kalan çeviriler ve panelin yazı boyu (`PhoneMemory`); `reset` unutturur.
     private let phoneMemory = PhoneMemory()
     public var englishPhoneMessages = false
@@ -221,6 +226,31 @@ public final class RegionWatcher {
     private var yieldLogged = Set<String>()
     /// Satırların bir kez seçilen çizim kipi (`steadyPaints`); satırın yazısıyla anılır.
     private var rowPaints: [String: RowPaint] = [:]
+    /// "Menülerde Türkçeyi yanına yaz" (`UserSettings.screenTextBeside`, varsayılan kapalı). Kapalıyken menü, görev, kart,
+    /// yardım ve tuş istemi Türkçesi özgün yazının kendi dikdörtgenine, o kutunun ölçülen zemininde örtülerek çizilir
+    /// (`inPlaceKind`, `coveredInPlace`); yer özgün yazıdan geldiği için her okumada yeniden karar verilmez. Oyun dünyasındaki
+    /// tabela ve sahne yazısı (#1300) eskisi gibi kalır. Değişince satırların saklı kipi unutulur. Windows ve Android aynı.
+    public var writesBeside = false {
+        didSet {
+            guard writesBeside != oldValue else { return }
+            rowPaints.removeAll()
+            screenLock.release(reason: "çizim ayarı değişti")
+        }
+    }
+
+    /// Ekran kilidi (`ScreenLock`): otomatik ekran yazısının ve hazır alanların (#1391) kararlı ekranı kilitlenir; küçük
+    /// değişiklikte kutu taşınmaz, eklenmez, kalkmaz. Altyazı, görev kutusu, kenar bildirimi ve telefon kilidin dışında.
+    /// Windows ve Android aynı.
+    public var locksScreen = true {
+        didSet { if !locksScreen { screenLock.release(reason: "kilit kapatıldı") } }
+    }
+    let screenLock = ScreenLock()
+    /// Alanların bu turda (ya da iz değişmediyse en son) okunan ekran yazısı blokları (`ScreenLock.observe`).
+    private var observed: [String: [ScreenLock.Block]] = [:]
+    /// Alanın gürültü/sahne yazısı sayılıp çizilmeyen okuması; aynı okuma kilidin bloklarına girmez.
+    private var rejectedKeys: [String: String] = [:]
+    /// Denemeler: iz değişmese de her turda okunur (art arda okumaların oynatılması).
+    var rereadsEveryPass = false
 
     /// Oyun paketi: satırın hazır Türkçesi (ana altyazıyla aynı arama).
     public var packLookup: ((String) -> PackMatch?)?
@@ -310,6 +340,7 @@ public final class RegionWatcher {
         self.drops = DropLog(clock: clock)
         self.implausibleLog = ReadPlausibility.Log(clock: clock)
         self.phoneTrace = DropLog(clock: clock)
+        screenLock.onLog = { [weak self] in self?.onLog?($0) }
     }
 
     /// Bir tur sürüyor mu.
@@ -320,14 +351,31 @@ public final class RegionWatcher {
     /// önceki haberin "Vali karşılaştırıyor" kutusu hava uygulamasında) bir süre duruyordu. Telefon açıkken bu alanlar
     /// zaten önerilmez (Windows ve Android ile aynı).
     func clearScreenText() {
+        var cleared = Set<String>()
         for (id, state) in states where id.hasPrefix("auto-") && id != MissionLine.areaId {
-            if !state.shown.isEmpty { server.sendRegion(id: id, text: "", box: nil, lineHeight: nil) }
+            if !state.shown.isEmpty { cleared.insert(id) }
             states[id] = nil
         }
+        // Görev satırının kutusu telefonun alanındaysa (görev yolu telefonun yazısını okumuştu, #1443) o da kalkar.
+        if let phone = phoneShield, let state = states[MissionLine.areaId], !state.shown.isEmpty,
+           let box = state.renderedBox, PhoneShield.covers(box, phone: phone) {
+            cleared.insert(MissionLine.areaId)
+            states[MissionLine.areaId] = nil
+            onLog?("telefon açık: görev satırı yolunun telefonun üstündeki kutusu kaldırıldı")
+        }
+        // Kilidin çizili tuttuğu kutular da kalkar (izleyici onları çoktan bırakmış olabilir). Hazır alanın kutusu kalkınca
+        // izleyici de unutur: yazı yeniden okununca yeniden çizilir (#1391).
+        for id in screenLock.displayed.keys where !cleared.contains(id) { states[id] = nil }
+        cleared.formUnion(screenLock.displayed.keys)
+        screenLock.release(reason: "telefon açıldı")
+        observed.removeAll()
+        for id in cleared.sorted() { server.sendRegion(id: id, text: "", box: nil, lineHeight: nil) }
     }
 
     /// Her karede çağrılır; tur zamanı geldiyse ve önceki tur bittiyse turu arka planda başlatır, hemen döner.
     public func offer(_ frame: CGImage, areas: [ExtraArea], phone pose: GamePhoneGeometry.Pose? = nil, capturedAt: Int? = nil) {
+        if (pose == nil) != (phoneShield == nil) { shieldLogged.removeAll() }
+        phoneShield = pose?.bounds
         if let pose {
             if phoneSession == nil {
                 let session = PhoneRegionSession(reader: reader, translator: translator, server: server)
@@ -347,7 +395,7 @@ public final class RegionWatcher {
         let time = now()
         // Altyazı okuması sırada bekliyorsa (ya da okuyucu takılıysa) ek alanlar seyrek okunur: altyazı her zaman önce.
         let interval = (areas.contains(where: \.auto) ? min(intervalMs, Self.autoIntervalMs) : intervalMs) * slowdown()
-        let manualDue = (!areas.isEmpty || states.values.contains { !$0.shown.isEmpty })
+        let manualDue = (!areas.isEmpty || states.values.contains { !$0.shown.isEmpty } || (locksScreen && screenLock.holds))
             && (lastPass.map { time - $0 >= interval } ?? true)
         let phone = phoneSession
         let phoneDue = phone?.beginIfDue(time) ?? false
@@ -396,7 +444,7 @@ public final class RegionWatcher {
             yieldLogged = yielded
         }
         for (id, state) in states where !ids.contains(id) {
-            if !state.shown.isEmpty { server.sendRegion(id: id, text: "", box: nil, lineHeight: nil) }
+            if !state.shown.isEmpty { emit(id, text: "", box: nil, lineHeight: nil) }
             states[id] = nil
         }
         // Bütün kare (çizim kipi ve boş alan ölçümü, #1339) turda en çok bir kez, ilk okunan yazıda ve ana iş parçacığının
@@ -407,6 +455,68 @@ public final class RegionWatcher {
             await visit(area, frame: frame, screen: screen, session: started)
             server.regionsAlive()
         }
+        guard session == started, locksScreen else { return }
+        // Ekran kilidi turun bütün ekran yazısına bakar (`ScreenLock`): kilitlenir, açılır ya da bekleyen yazı güncellenir.
+        observed = observed.filter { ids.contains($0.key) }
+        rejectedKeys = rejectedKeys.filter { ids.contains($0.key) }
+        // Hazır alan da kilide girer; iki yolun aynı yerde okuduğu satır öncelikli yolunki sayılır (#1391).
+        let covered = areas.filter { screenLock.covers($0.id) }
+        let blocks = screenLock.merge(covered.map { ($0.id, observed[$0.id] ?? []) })
+        // Dedektörün bir an önermediği alanın kilitli kutuları hemen ekran değişikliği sayılmaz (`ScreenLock.unreadMs`).
+        // Boş okunan alan da (menü durumu kapanınca menü dışı okunan liste) bir an okunmamış sayılır.
+        let read = screenLock.routes
+            ? covered.filter { !(observed[$0.id] ?? []).isEmpty }.map {
+                ScreenLock.Block(key: "", box: TextBox(left: $0.region.left, top: $0.region.top, right: $0.region.right,
+                                                       bottom: $0.region.bottom), route: ScreenLock.rank($0.id))
+            }
+            : nil
+        deliver(screenLock.observe(blocks, at: now(), read: read))
+    }
+
+    /// Ekran yazısı alanının gönderisi ekran kilidinden geçer (`ScreenLock.offer`); diğer alanlar doğrudan gider.
+    private func emit(_ id: String, text: String, box: TextBox?, lineHeight: Double?, icons: [IconPlacement]? = nil,
+                      blocks: [ScreenTranslation.Item]? = nil) {
+        guard locksScreen, screenLock.covers(id) else {
+            if text.isEmpty, box == nil, icons == nil, blocks == nil {
+                server.sendRegion(id: id, text: text, box: box, lineHeight: lineHeight)
+            } else {
+                server.sendRegion(id: id, text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: blocks)
+            }
+            // Görev kutusu kilidin dışında ama öncelikli yol: onunla çakışan ekran yazısı çizilmez (#1391).
+            if locksScreen, ScreenLock.blocks(id) {
+                deliver(screenLock.block(id: id, payload: text.isEmpty ? nil
+                    : ScreenLock.Payload(text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: blocks)))
+            }
+            return
+        }
+        let payload = text.isEmpty ? nil
+            : ScreenLock.Payload(text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: blocks)
+        deliver(screenLock.offer(id: id, payload: payload))
+    }
+
+    private func deliver(_ sends: [ScreenLock.Send]) {
+        for send in sends {
+            if let p = send.payload {
+                server.sendRegion(id: send.id, text: p.text, box: p.box, lineHeight: p.lineHeight, icons: p.icons, blocks: p.blocks)
+            } else {
+                server.sendRegion(id: send.id, text: "", box: nil, lineHeight: nil)
+            }
+            // Kilit kutuyu izleyicinin bilmeden kaldırdı: alan unutulur, yazı geri gelince yeniden çizilir.
+            if send.forget { states[send.id] = nil }
+        }
+    }
+
+    /// Bu okumanın ekran kilidine giren blokları: gürültü, boş ya da az önce çizilmeyip atılan okuma girmez.
+    private func noteObserved(_ candidate: Candidate, area: ExtraArea) {
+        guard locksScreen, screenLock.covers(area.id) else { return }
+        let labelLike = area.menu || isUiLabel(candidate)
+        if candidate.key.isEmpty || rejectedKeys[area.id] == candidate.key
+            || ScreenTextNoise.isNoise(candidate.paragraphs.joined(separator: " "), menu: labelLike) {
+            observed[area.id] = []
+            return
+        }
+        observed[area.id] = Self.blockTexts(candidate).map { ScreenLock.Block(key: ScreenLock.key($0.text), box: $0.box) }
+            .filter { !$0.key.isEmpty }
     }
 
     private func visit(_ area: ExtraArea, frame: CGImage, screen: ScreenFrame, session: Int) async {
@@ -422,7 +532,7 @@ public final class RegionWatcher {
             ReadScheduler.changed($0, signature, threshold: ReadScheduler.defaultChangeThreshold)
         } ?? true
         state.signature = signature
-        guard changed else {
+        guard changed || rereadsEveryPass else {
             // İz bir tur değişmedi: okunan yazı kararlıdır.
             state.unsteady = 0
             state.unsteadySince = nil
@@ -445,7 +555,11 @@ public final class RegionWatcher {
                 states[area.id] = state
                 return
             }
-            // Gösterilen kutu kalkar.
+            // Gösterilen kutu kalkar; kilit de bu alanın yazısını gitmiş sayar (#1391: hazır alan kilitte).
+            if locksScreen, screenLock.covers(area.id) {
+                observed[area.id] = []
+                deliver(screenLock.withdraw(id: area.id))
+            }
             state.candidate = nil
             state.lastRead = nil
             let wasShown = !state.shown.isEmpty
@@ -461,7 +575,7 @@ public final class RegionWatcher {
             state.renderedBlocks = nil
             states[area.id] = state
             if wasShown {
-                server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+                emit(area.id, text: "", box: nil, lineHeight: nil)
                 onLog?("ek alan \(area.name): arayüz kutusu yok, kaldırıldı")
             }
             return
@@ -495,13 +609,18 @@ public final class RegionWatcher {
         let place = TextBox(left: region.left, top: region.top, right: region.right, bottom: region.bottom)
         let geometry = (area.auto || GameAreaPresets.isPreset(area.id)) && !area.menu && area.id != MissionLine.areaId
             && !ScreenNotices.isNotice(id: area.id)
-        let own = subtitleEcho?.filter(reading, place: place, geometry: geometry) ?? reading
+        // Telefon açıkken telefonun alanındaki satırlar telefon okuyucusunundur; bu yol onları okumaz (`PhoneShield`, #1443).
+        let shielded = PhoneShield.filter(reading, region: region, phone: phoneShield)
+        if shielded.dropped > 0, shieldLogged.insert(area.id).inserted {
+            onLog?("telefon açık: \(area.name) yolunun telefonun alanındaki \(shielded.dropped) satırı bastırıldı, telefon önde")
+        }
+        let own = subtitleEcho?.filter(shielded.kept, place: place, geometry: geometry) ?? shielded.kept
         // Kullanıcının kendi ek alanı da (#1324: "Telefon (sağ alt)" alanındaki tuş ipuçları) hazır ve otomatik alan gibi
         // özgün stilinde, grup grup ve çizim kipiyle (yanına yazma, ikiz kutu) çizilir: önceden tek kutu tuş simgelerinin
         // üstünü örtüyor, yazı boyu her okumada alanın kutusuna göre değişiyordu. Windows ve Android aynı.
         let painting = DispatchTime.now().uptimeNanoseconds
         var candidate = Self.candidate(own, in: region, frame: crop, auto: area.auto, menu: area.menu,
-                                       styled: true, kind: ScreenTextKind.of(area), screen: screen)
+                                       styled: true, kind: ScreenTextKind.of(area), screen: screen, beside: writesBeside)
         if let blocks = candidate.blocks {
             let before = blocks.map { $0.paint?.mode }
             candidate.blocks = Self.steadyPaints(blocks, texts: Self.blockTexts(candidate).map(\.text), memory: &rowPaints,
@@ -517,6 +636,7 @@ public final class RegionWatcher {
                        + candidate.unsure.map { "«\(SubtitleLog.excerpt(IconText.plain($0)))»" }.joined(separator: ", "))
             }
         }
+        if !(candidate.key.isEmpty && !candidate.unsure.isEmpty) { noteObserved(candidate, area: area) }
         if candidate.key.isEmpty, !candidate.unsure.isEmpty {
             // Okunan her satır güvensiz: boş alan değildir (alan reddedilmez, gösterilen kutu kalır); sonraki tur yeniden okur.
             state.signature = nil
@@ -578,7 +698,7 @@ public final class RegionWatcher {
                     fresh += 1
                 }
                 if kept.isEmpty {
-                    server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+                    emit(area.id, text: "", box: nil, lineHeight: nil)
                     state.shownText = ""
                     state.renderedText = nil
                     state.renderedBlocks = nil
@@ -621,6 +741,10 @@ public final class RegionWatcher {
     /// yazının çevirisi kalkıp geri gelmez.
     private func clearIfUnsteady(_ candidate: Candidate, area: ExtraArea, state: inout State, before: [UInt8]?,
                                  signature: [UInt8]) {
+        // Görev kutusunun ömrü görev satırınındır (`MissionLine.holdMs` histerezisi): satır ekrandan kalkınca alan listeden
+        // çıkar ve kutu o turda kalkar. Alanın boş ya da kararsız okuması (görev satırı bir okumada kaçtı, kamera geçişi)
+        // kutuyu kaldırmaz; gerçek kare okumalarında görev kutusu üç kez kalkıp geliyordu (Windows ve Android aynı).
+        if area.id == MissionLine.areaId { return }
         if Self.partlyVisible(candidate.text, state.shownText) {
             state.unsteady = 0
             state.unsteadySince = nil
@@ -638,7 +762,7 @@ public final class RegionWatcher {
             && turns > patience
         guard gone || Self.unsteadyLong(turns: turns, elapsedMs: time - since, patience: patience) else { return }
         let shownText = state.shownText
-        server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+        emit(area.id, text: "", box: nil, lineHeight: nil)
         state.shown = ""
         state.shownText = ""
         state.shownIcons = 0
@@ -768,9 +892,10 @@ public final class RegionWatcher {
     /// sayaç ("12:00 pm") çevrilmez. Önceden hazır alanın çevirisi tek siyah kutuda görev resminin de üstünü örtüyordu (#856).
     /// `kind`: alanın yerinden belli türü (`ScreenTextKind.of(area)`); otomatik alanda grupların çizim kipini seçer.
     /// `screen`: bütün kare (verilirse çizim kipi ve boş alan onda ölçülür; `frame` yalnız okunan alandır).
+    /// `beside`: "Menülerde Türkçeyi yanına yaz" (`writesBeside`); false: arayüz yazısı yerinde örtülür (`inPlaceKind`).
     static func candidate(_ reading: Reading, in region: CropRegion, frame: CGImage? = nil, auto: Bool = false,
                           menu: Bool = false, styled: Bool = false, kind: ScreenTextKind? = nil,
-                          screen: ScreenFrame? = nil) -> Candidate {
+                          screen: ScreenFrame? = nil, beside: Bool = true) -> Candidate {
         let styled = auto || styled
         // Ekran yazısı (otomatik alan, oyunun hazır yardım/mesaj alanı): simge ve bozuk okuma süzgeçleri menü durumundan
         // bağımsız (#1365 beta.105: menü düşünce "KM Collect…", "ocdich for the onurn Ape" geçip motora gidiyordu).
@@ -897,7 +1022,8 @@ public final class RegionWatcher {
                                               background: block.style!.background, foreground: block.style!.foreground,
                                               upper: block.look!.upper, align: block.look!.align,
                                               words: TextPainter.words(joined),
-                                              kind: Self.paintKind(group, lines: lines, cards: cards, area: kind),
+                                              kind: Self.inPlaceKind(Self.paintKind(group, lines: lines, cards: cards, area: kind),
+                                                                     beside: beside),
                                               prompt: joined.contains(ButtonIcons.marker) || ButtonPrompts.isPrompt(IconText.plain(joined)))
                 }
                 // Kare bir kez çizilir (ölçüm ve kişi resmi aynı noktalardan; bütün kare turda bir kez, `ScreenFrame`).
@@ -906,6 +1032,7 @@ public final class RegionWatcher {
                 for k in paints.indices {
                     if let face = paints[k].portrait, let pixels { paints[k].portraitImage = TextPainter.portraitImage(face, pixels: pixels) }
                 }
+                if !beside { paints = paints.map(Self.coveredInPlace) }
                 for (k, i) in painted.enumerated() where k < paints.count {
                     list[i].paint = whole == nil ? paints[k].placed(in: place) : paints[k]
                     // Kutunun ucunda simge varsa yazı simgeye yaslanır (#1266: "SEÇ" tuş simgesinin yanında).
@@ -1011,6 +1138,20 @@ public final class RegionWatcher {
     /// Otomatik alandaki grubun çizim kipini seçen türü (`TextPainter.Target.kind`): alanın yerinden belli türü (menü,
     /// telefon, yardım köşesi, görev satırı), haritanın görev kartının parçası görev/hedef, kalanı okunan yazıdan
     /// (`ScreenTextKind.of(paragraphs:)`). Windows (RegionWatcher.PaintKind) ve Android (paintKind) aynı.
+    /// Yanına yazma kapalıyken (`writesBeside`) çizim kipine verilen tür: arayüz yazısı (menü, görev/kart, yardım ve tuş
+    /// istemi) nil olur, `TextPainter` onu yerinde örter (zemin o kutudan ölçülür; simge ve kişi resmi örtüye girmez).
+    /// Diğer yazı (oyun dünyasındaki tabela, sahne yazısı; #1300) türünü korur. Windows ve Android aynı.
+    static func inPlaceKind(_ kind: ScreenTextKind, beside: Bool) -> ScreenTextKind? {
+        if beside { return kind }
+        return kind == .other ? .other : nil
+    }
+
+    /// Yanına yazma kapalıyken ikiz kutu çizilmez: kutunun (kart, bildirim, panel) yazısı kendi dikdörtgenine, kutunun
+    /// ölçülen zemin renginde örtülür. Yanına yazılan sahne yazısı (#1300) olduğu gibi kalır. Windows ve Android aynı.
+    static func coveredInPlace(_ paint: TextPaint) -> TextPaint {
+        paint.mode == .twin ? coverOnly(paint) : paint
+    }
+
     static func paintKind(_ group: ScreenTranslation.Group, lines: [TextLine], cards: [MissionCard.Card],
                           area: ScreenTextKind?) -> ScreenTextKind {
         if let area { return area }
@@ -1343,6 +1484,12 @@ public final class RegionWatcher {
     /// Kararlı yazı: öncekinden farklıysa çevrilip gönderilir, boşsa kutu kalkar.
     private func commit(_ candidate: Candidate, area: ExtraArea) async {
         guard var state = states[area.id] else { return }
+        // Görev kutusu boş ya da gürültü okumayla kalkmaz (`clearIfUnsteady`): görev satırı ekrandan kalkınca alan listeden
+        // çıkar (`MissionLine.holdMs`). Windows ve Android aynı.
+        if area.id == MissionLine.areaId, !state.shown.isEmpty,
+           candidate.key.isEmpty || ScreenTextNoise.isNoise(candidate.paragraphs.joined(separator: " "), menu: false) {
+            return
+        }
         // Menü dışındaki otomatik alanın türü okunan yazıdan çıkar (yardım/eylem ya da diğer); kapalı tür gürültü gibi
         // çizilmez, dedektöre bildirilir.
         if area.auto, area.menu, !candidate.missionCard, ScreenTextKind.isHud(candidate.paragraphs) { onAutoHud?(area.id) }
@@ -1356,8 +1503,10 @@ public final class RegionWatcher {
             // Kendiliğinden bulunan alanda yazı yok ya da gürültü (sayaç, harita, kısa etiket): çevrilmez, dedektöre
             // bildirilir; o görüntü değişmedikçe alan yeniden önerilmez.
             if !state.shown.isEmpty || !(state.renderedText ?? "").isEmpty {
-                server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+                emit(area.id, text: "", box: nil, lineHeight: nil)
             }
+            rejectedKeys[area.id] = candidate.key
+            if screenLock.covers(area.id), locksScreen { observed[area.id] = [] }
             state.shown = candidate.key
             state.shownText = candidate.text
             state.renderedKey = candidate.key
@@ -1373,6 +1522,12 @@ public final class RegionWatcher {
                   let renderedText = state.renderedText, !renderedText.isEmpty else { return }
             guard state.renderedBox != candidate.box || state.renderedLineHeight != candidate.lineHeight
                     || state.renderedLayout != candidate.blocks else { return }
+            // Görev kutusu okuma kutusunun küçük oynamasıyla (satır yüksekliğinin çeyreğinden az) yer ve boy değiştirmez
+            // (`MissionLine.near`): pencere karelerinde görev satırı her okumada bir iki piksel oynuyor, kutu yeniden
+            // gönderilip titriyordu. Windows ve Android aynı.
+            if area.id == MissionLine.areaId, let before = state.renderedBox, let now = candidate.box, MissionLine.near(before, now) {
+                return
+            }
             // Aynı yazı kaydı: çeviriler korunur, bloklar yeni yerlerine taşınır (anahtar aynıysa grup sayısı da aynıdır).
             var moved: [(group: Int, item: ScreenTranslation.Item)]?
             if let rendered = state.renderedBlocks, let current = candidate.blocks {
@@ -1425,7 +1580,7 @@ public final class RegionWatcher {
         state.shownIcons = Self.iconCount(candidate)
         states[area.id] = state
         guard !candidate.key.isEmpty else {
-            server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+            emit(area.id, text: "", box: nil, lineHeight: nil)
             states[area.id]?.renderedKey = candidate.key
             states[area.id]?.renderedText = ""
             states[area.id]?.renderedIcons = nil
@@ -1480,7 +1635,7 @@ public final class RegionWatcher {
         if similar.allSatisfy({ $0 }) {
             drops.note("RegionWatcher", "\(area.name): çevirisi aslıyla aynı, gösterilmedi",
                        IconText.plain(candidate.paragraphs.joined(separator: " ")), log: onLog)
-            server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+            emit(area.id, text: "", box: nil, lineHeight: nil)
             states[area.id]?.renderedKey = candidate.key
             states[area.id]?.renderedText = ""
             states[area.id]?.renderedIcons = nil
@@ -1524,16 +1679,16 @@ public final class RegionWatcher {
     private func send(_ area: ExtraArea, text: String, box: TextBox?, lineHeight: Double?, icons: [IconPlacement]?,
                       blocks: [ScreenTranslation.Item]?) {
         guard let blocks else {
-            server.sendRegion(id: area.id, text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: nil)
+            emit(area.id, text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: nil)
             return
         }
         let shown = Self.drawable(blocks)
         if shown.count < blocks.count { onLog?("ek alan \(area.name): \(blocks.count - shown.count) boş kutu çizilmedi") }
         if shown.isEmpty {
-            server.sendRegion(id: area.id, text: "", box: nil, lineHeight: nil)
+            emit(area.id, text: "", box: nil, lineHeight: nil)
             return
         }
-        server.sendRegion(id: area.id, text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: shown)
+        emit(area.id, text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: shown)
     }
 
     /// Yazı taşıyan bloklar (#1365 beta.105: haritada boş koyu kutular): Türkçesinde harf, rakam ya da kumanda simgesi
@@ -1907,7 +2062,11 @@ public final class RegionWatcher {
         worldText.removeAll()
         autoSeen.removeAll()
         rowPaints.removeAll()
-        let anyShown = states.values.contains { !$0.shown.isEmpty }
+        observed.removeAll()
+        rejectedKeys.removeAll()
+        let lockShown = !screenLock.displayed.isEmpty
+        screenLock.reset()
+        let anyShown = states.values.contains { !$0.shown.isEmpty } || lockShown
         states.removeAll()
         if anyShown { server.clearRegions() }
     }

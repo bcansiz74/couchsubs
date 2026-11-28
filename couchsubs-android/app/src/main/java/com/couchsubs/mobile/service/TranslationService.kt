@@ -475,6 +475,8 @@ class TranslationService : Service() {
      * aramada bulunamazsa kalkar ([com.couchsubs.mobile.core.SubtitlePipeline.heldPhone]; Mac/iPhone ve Windows ile aynı).
      */
     private var subtitlePhoneMisses = 0
+    /** Açık telefonun ekran ışığı: karanlıkta arama ıskalasa da ışığı tutan telefon bırakılmaz ([com.couchsubs.mobile.core.PhoneGlowKeeper], #1443). */
+    private val subtitlePhoneGlow = com.couchsubs.mobile.core.PhoneGlowKeeper()
     /**
      * Doğrulanmamış telefon adayı ve ilk görüldüğü an: ekranındaki satırlar kısa süre altyazı sayılmaz
      * ([com.couchsubs.mobile.core.SubtitlePipeline.CANDIDATE_HOLD_MS]; #1251, Mac/iPhone ve Windows ile aynı).
@@ -554,9 +556,11 @@ class TranslationService : Service() {
         var seenBounds: CropRegion? = null
         val capture = try {
             val started = System.nanoTime()
-            // 30 sn'de bir arama durumu satırı (telefon bulunamasa da): ıska ölçütü, parlaklık, çözücü biçimi ve ham Y aralığı.
+            // 30 sn'de bir arama durumu satırı (telefon bulunamasa da): ıska ölçütü, parlaklık, kare biçimi (Xbox'ta libwebrtc
+            // karesinin boyutu, düzlem adımları ve aralığı; #1385), ham Y aralığı ve otomatik ekran yazısının durumu.
             val sample = phoneTracker.sample(com.couchsubs.mobile.ocr.LivePhoneImage(frame), com.couchsubs.mobile.core.monotonicClock()) {
-                com.couchsubs.mobile.ocr.PhoneFrames.describe(frame)
+                com.couchsubs.mobile.ocr.PhoneFrames.describe(frame) + ", otomatik ekran yazısı " +
+                    (if (settings.autoScreenText && !fullScreenArea) "açık (${autoAreas.size} alan)" else "kapalı")
             }
             if (sample.sampled) watcher.timing.add(com.couchsubs.mobile.core.RegionWatcher.STAGE_TRACK, System.nanoTime() - started)
             if (!sample.sampled) {
@@ -623,7 +627,9 @@ class TranslationService : Service() {
         // (GTA 6 yardım/mesaj köşesi) dışlanmaz: üstlerine taşan yazı (haritanın konum kartı) tek alan olarak bulunur, hazır
         // alan o sırada okunmaz ([com.couchsubs.mobile.core.RegionWatcher.yieldingPresets], #1391).
         val phone = if (phoneSeen) phoneBounds else null
-        val excluded = extraAreas.map { it.region } +
+        // Kenar bildirimi ve bildirim kartı (NoticeCard, #1443) kendi alanında okunur: başlığı ikinci kez ekran yazısı olmaz
+        // (Mac/iPhone ve Windows aynı).
+        val excluded = extraAreas.map { it.region } + noticeAreas.map { it.region } +
             listOfNotNull(phone?.let { com.couchsubs.mobile.core.ScreenTextDetector.paddedPhone(it) })
         val subtitle = region
         try {
@@ -773,8 +779,8 @@ class TranslationService : Service() {
         }
         subtitleServer.onLegacyClient = { LiveState.update { it.copy(legacyTv = true) }; Log.i(TAG, "TV uygulamasını güncelleyin; geçiş bağlantısı.") }
         // TV uygulaması sürümünü akışla bildirir; eskiyse ana ekran "TV uygulamasını güncelle" der (#884, #891).
-        subtitleServer.onTvAppVersion = { version ->
-            runCatching { com.couchsubs.mobile.tv.TvAppUpdate.reported(applicationContext, version) }
+        subtitleServer.onTvAppVersion = { version, host ->
+            runCatching { com.couchsubs.mobile.tv.TvAppUpdate.reported(applicationContext, version, host) }
                 .onFailure { Log.w(TAG, "TV uygulaması sürümü işlenemedi: ${it.message}") }
         }
         // Telefondaki TV paketinin sürümü `link` olayıyla TV'ye gider; TV daha eskiyse paneli "TV uygulaması eski" der
@@ -864,6 +870,8 @@ class TranslationService : Service() {
             null
         }
         Backend.breadcrumb("çeviri: paketler ${packTitles?.size ?: "yok"}")
+        // Paketler kapalıyken de oyun okunan satırlardan tanınır (#1443): GTA 6 telefonu oyun bilinmeden aranmaz.
+        var identifyFromPacks = !demo && settings.sourceLanguage == "en"
         // Ayarlardan paket içe aktarılınca ya da silinince bu oturumun paketleri hemen yeniden okunur.
         Services.onLocalPacksChanged = {
             try {
@@ -932,7 +940,19 @@ class TranslationService : Service() {
                     server = this@TranslationService.server
                     onCastChanged = { json -> settings.dubbingCast = json }
                 }.speak(com.couchsubs.mobile.core.SpokenLine.of(pair.source, pair.translation), settings.dubbingCast, settings.dubbingOutput)
-                if (replacement == null) PlayedGame.noteLine(pair.origin == "paket", library)
+                if (replacement == null) {
+                    // Paketler kapalıyken satır pakette yalnız oyunu tanımak için aranır (#1443; PlayedGame.noteLine). Paketler
+                    // ilk kez burada açılır; bellek yetmezse bu oturumda bir daha denenmez.
+                    val packsOn = packTitles != null && settings.packsEnabled
+                    val identify = if (pair.origin != "paket" && identifyFromPacks && !packsOn) pair.source else null
+                    try {
+                        if (identify != null) library.setDisabled(settings.disabledPacks)
+                        PlayedGame.noteLine(pair.origin == "paket", library, identify)
+                    } catch (error: OutOfMemoryError) {
+                        identifyFromPacks = false
+                        Log.e(TAG, "packs identify", error)
+                    }
+                }
                 Services.addToHistory(pair.source, pair.translation,
                     if (pair.origin == "paket") com.couchsubs.mobile.core.SubtitleHistory.PACK else com.couchsubs.mobile.core.SubtitleHistory.ENGINE)
                 // Paket başına oturumda bir kez (her satırda olay göndermeyelim); toplam sayı oturum sonunda gider.
@@ -1042,6 +1062,7 @@ class TranslationService : Service() {
                 if (!playsGta6) {
                     subtitlePhone = null
                     subtitlePhoneMisses = 0
+                    subtitlePhoneGlow.reset()
                     subtitlePhoneCandidate = null
                 } else if (now - subtitlePhoneAt >= com.couchsubs.mobile.core.GamePhoneTracker.INTERVAL_MS || now < subtitlePhoneAt) {
                     subtitlePhoneAt = now
@@ -1054,7 +1075,17 @@ class TranslationService : Service() {
                         null
                     }
                     regionWatcher?.timing?.add(com.couchsubs.mobile.core.RegionWatcher.STAGE_TRACK, System.nanoTime() - started)
-                    val (next, misses) = com.couchsubs.mobile.core.SubtitlePipeline.heldPhone(looked?.phone, subtitlePhone, subtitlePhoneMisses)
+                    // Karanlıkta arama ıskalarsa son yerinde ekranın ışığına bakılır (izleyiciyle aynı eşikler ve süre, #1443).
+                    val image = com.couchsubs.mobile.ocr.LivePhoneImage(frame)
+                    val glowing = subtitlePhoneGlow.observe(looked?.phone?.pose, subtitlePhone?.pose, now) {
+                        try { com.couchsubs.mobile.core.GamePhoneGeometry.glow(image, it) } catch (error: Exception) { null }
+                    }
+                    glowing.began?.let { began ->
+                        Log.i(TAG, "telefon karanlıkta ekranının ışığıyla tutuluyor, ekranındaki satırlar altyazı sayılmıyor (ekran " +
+                            "${Math.round(began.screen)}/255, çevresi ${Math.round(began.ring)}/255)")
+                    }
+                    val (next, misses) = com.couchsubs.mobile.core.SubtitlePipeline.heldPhone(looked?.phone, subtitlePhone,
+                        subtitlePhoneMisses, glowing.holds)
                     subtitlePhone = next
                     subtitlePhoneMisses = misses
                     val (candidate, since) = com.couchsubs.mobile.core.SubtitlePipeline.candidate(
@@ -1071,10 +1102,21 @@ class TranslationService : Service() {
                 val unconfirmed = subtitlePhone == null && playsGta6 && com.couchsubs.mobile.core.SubtitlePipeline.holdsCandidate(
                     subtitlePhoneCandidate, subtitlePhoneCandidateSince, now)
                 val phone = subtitlePhone ?: if (unconfirmed) subtitlePhoneCandidate else null
+                // GTA 6'nın sağ alttaki bildirim kartı (gelen arama, mesaj) altyazı alanından bağımsız kendi yerinde çevrilir
+                // (NoticeCard, #1443): oyun GTA 6 iken ve ekran yazısı ya da telefon çevirisi açıkken. Kart araması kare
+                // arabelleği yeniden kullanıldığı için Y düzleminin küçük kopyasında yapılır (Mac/iPhone ve Windows aynı).
+                val cards = if (com.couchsubs.mobile.core.NoticeCard.enabled(true, playedGame, settings.autoScreenText, settings.readsGamePhone)) {
+                    val buffer = frame.buffer
+                    val limit = buffer.capacity()
+                    com.couchsubs.mobile.core.NoticeCard.grid(frame.width, frame.height) { x, y ->
+                        val index = y * frame.rowStride + x
+                        if (index < limit) buffer.get(index).toInt() and 0xFF else 0
+                    }
+                } else null
                 SubtitleReader.copyRegion(frame, area)?.let { pixels ->
                     lastRead = now
                     reading.set(true)
-                    ocr.execute { read(pixels, area, capturedAt, phone, unconfirmed) }
+                    ocr.execute { read(pixels, area, capturedAt, phone, unconfirmed, cards) }
                 }
             }
             offerGamePhone(frame)
@@ -1088,6 +1130,8 @@ class TranslationService : Service() {
             // turda yeni ~4 MB kopya alınıyordu).
             var screenTaken: RegionPixels? = null
             val screenText = com.couchsubs.mobile.core.ScreenTextDetector.outsidePhone(autoAreas, if (phoneSeen) phoneBounds else null)
+            // "Menülerde Türkçeyi yanına yaz" kapalıyken (varsayılan) arayüz yazısı yerinde örtülür (Mac/iPhone ve Windows aynı).
+            regionWatcher?.writesBeside = settings.screenTextBeside
             regionWatcher?.offer(extraAreas + presetAreas + missionAreas + notices + screenText, crop = { r ->
                 SubtitleReader.copyRegion(frame, r)?.let {
                     com.couchsubs.mobile.core.RegionWatcher.Crop(it, com.couchsubs.mobile.core.RegionSignature.of(it.nv21, it.width, it.height), it.gray, it.color)
@@ -1501,7 +1545,8 @@ class TranslationService : Service() {
     }
 
     private fun read(pixels: RegionPixels, area: CropRegion, capturedAt: Long,
-                     phone: com.couchsubs.mobile.core.ScreenPhoneCard.Handset? = null, unconfirmed: Boolean = false) {
+                     phone: com.couchsubs.mobile.core.ScreenPhoneCard.Handset? = null, unconfirmed: Boolean = false,
+                     cards: com.couchsubs.mobile.core.GrayFrame? = null) {
         try {
             // Bölge değişmediyse (aynı altyazı duruyor) yeniden okunmaz; son okuma hattı yine besler (kararlılık ve
             // silme saate bağlıdır, Windows'taki ReadScheduler gibi). Aynı okuma en çok 20 kare (hızlı okumada 2) kullanılır.
@@ -1522,7 +1567,8 @@ class TranslationService : Service() {
                 com.couchsubs.mobile.core.RegionSignature.of(pixels.nv21, pixels.width, pixels.height),
                 capturedAt, ocrMs, phone, reused = reused,
                 darkInk = com.couchsubs.mobile.core.InkTone.sampler(pixels.gray),
-                packageLook = com.couchsubs.mobile.core.PackageText.sampler(pixels.gray, pixels.color), unconfirmed = unconfirmed)
+                packageLook = com.couchsubs.mobile.core.PackageText.sampler(pixels.gray, pixels.color), unconfirmed = unconfirmed,
+                noticeCard = cards?.let { com.couchsubs.mobile.core.NoticeCard.sampler(it) })
         } catch (error: java.util.concurrent.TimeoutException) {
             pipeline?.noteReadFailure(error)
             // Okuma süresinde bitmedi: takılan tanıyıcı bırakılır, sonraki kare yenisiyle okunur (yoksa yeni okuma da

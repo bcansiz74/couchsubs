@@ -21,6 +21,28 @@ public static class PhoneTrace
     public const string EmptyFlat = "eğik ekran düzeltilmiş okuması boş";
 
     /// <summary>Telefon bulundu ama önceki örnekten çok oynadı; iki uyumlu gözlem olmadığı için açılmadı.</summary>
+    /// <summary>Açık telefon sıkı aramada ve gevşek doğrulamada bulunamadı, son yerindeki iziyle tutuldu (<see cref="PhonePrint"/>; benzerlik %).</summary>
+    public static string Held(double similarity) => $"telefon aramada görünmedi, son yerinde iziyle tutuluyor (benzerlik %{Percent(similarity)})";
+
+    /// <summary>Telefon kapandı: son yerdeki iz de tutmadı (en iyi benzerlik %).</summary>
+    public static string PrintLost(double similarity) => $"telefonun izi son yerinde tutmadı (benzerlik %{Percent(similarity)})";
+
+    /// <summary>
+    /// Açık telefon aramada ve izde bulunamadı, karanlık sahnede son yerindeki ekran ışığıyla tutuldu (<see cref="PhoneGlow"/>;
+    /// ekranın ve çevresinin ortanca tonu, 0–255). Bu sırada telefonun alanında başka yollar bastırılır (<see cref="PhoneShield"/>).
+    /// </summary>
+    public static string GlowHeld(double screen, double ring) =>
+        $"telefon karanlıkta aramada görünmedi, ekranının ışığıyla tutuluyor (ekran {Tone(screen)}/255, çevresi {Tone(ring)}/255)";
+
+    /// <summary>Telefon kapandı: son yerde ekran ışığı da tutmadı ya da ışıkla tutma süresi (<see cref="PhoneGlow.HoldMs"/>) doldu.</summary>
+    public static string GlowLost(double screen, double ring) =>
+        $"telefonun ekran ışığı son yerinde tutmadı (ekran {Tone(screen)}/255, çevresi {Tone(ring)}/255)";
+
+    /// <summary>Telefon kapandı: ekran ışığıyla tutma süresi (<see cref="PhoneGlow.HoldMs"/>, son gerçek gözlemden) doldu.</summary>
+    public static readonly string GlowExpired = $"telefonun ekran ışığıyla tutma süresi doldu ({PhoneGlow.HoldMs} ms)";
+
+    private static int Tone(double value) => (int)Math.Round(value, MidpointRounding.AwayFromZero);
+
     public static string Moving(double share) => $"telefon oynuyor, açılmadı (%{Percent(share)} oynama)";
 
     /// <summary>Okunacak karede telefon izlenen yerden çok uzakta: tur atlandı.</summary>
@@ -57,7 +79,8 @@ public static class PhoneTrace
         if (level >= 0)
         {
             light = $", parlaklık {level}/255";
-            if (level < GamePhoneGeometry.DarkLevel) light += $" (karanlık, kazanç ×{Times(gain)})";
+            if (level < GamePhoneGeometry.DarkLevel)
+                light += gain == GamePhoneGeometry.Equalized ? " (karanlık, ton eşitleme)" : $" (karanlık, kazanç ×{Times(gain)})";
         }
         return $"telefon ilk aramada bulunamadı ({samples} arama): en ileri ölçüt {furthest}, en sık {common} ({commonCount}){candidate}, "
                + $"doğrulanmayan gözlem {unconfirmed} ({strict} sıkı){light}";

@@ -24,6 +24,7 @@ extension AppServices {
     /// Bu Mac'teki Remote Play penceresinden (PS Remote Play ya da chiaki-ng) okuyan görüntü kaynağı (bkz. `RemotePlayWindowStream`).
     func makeWindowStream(app: RemotePlayApp) -> StreamControlling { RemotePlayWindowStream(app: app) }
     func remotePlayInstalled(_ app: RemotePlayApp) -> Bool { RemotePlayWindowStream.isInstalled(app) }
+    func runningRemotePlayApp() -> String? { RemotePlayWindowStream.runningAppName() }
     /// Kullanıcının seçtiği OBS projektörü ya da oyun penceresini okuyan kaynak; aynı ScreenCaptureKit hattı.
     func makeCaptureWindowStream(target: WindowCaptureTarget) -> StreamControlling { RemotePlayWindowStream(target: target) }
     func captureWindows() async -> [WindowCaptureTarget] { await RemotePlayWindowStream.captureWindows() }
@@ -78,6 +79,9 @@ protocol AppServices: AnyObject {
     func makeWindowStream(app: RemotePlayApp) -> StreamControlling
     /// Seçilen Remote Play uygulaması (PS Remote Play ya da chiaki-ng) bu Mac'te kurulu mu.
     func remotePlayInstalled(_ app: RemotePlayApp) -> Bool
+    /// Bu Mac'te açık Remote Play uygulamasının adı (PS Remote Play ya da chiaki-ng); yoksa nil. Yalnız günlük için
+    /// sorulur: CouchSubs o uygulamaya dokunmaz (varsayılanı yukarıda; testlerde sahtesi).
+    func runningRemotePlayApp() -> String?
     /// Seçilen pencereden okuma (`UserSettings.captureWindow`): kaynak, seçilebilir pencereler ve ekran kaydı izni
     /// (varsayılanları yukarıda; testlerde sahtesi).
     func makeCaptureWindowStream(target: WindowCaptureTarget) -> StreamControlling
@@ -708,6 +712,8 @@ final class AppModel: ObservableObject {
     private var runningCheck: TVAppRunningCheck?
     /// Bağlı TV uygulamasının son bildirdiği sürüm (boş: sürüm bildirmeyen eski uygulama); bağlı uygulama yoksa nil.
     private var runningTVAppVersion: String?
+    /// Sürümünü bildiren son kayıtsız TV'nin adresi (aynı satır her bağlantıda yeniden yazılmasın).
+    private var lastOtherTVReport: String?
     /// LG geliştirici modunun kalan süresi (saat); CouchSubs uzattıktan sonra bilinir.
     @Published var devModeHoursLeft: Int?
     /// Son eşleşmede TV uygulaması açılamadı.
@@ -739,7 +745,10 @@ final class AppModel: ObservableObject {
                 server.setApart = settings.setTextApart
                 server.sendStyle(settings.style)
             }
-            if settings.autoScreenText != oldValue.autoScreenText { showsAutoScreenTextNotice = false }
+            if settings.autoScreenText != oldValue.autoScreenText {
+                showsAutoScreenTextNotice = false
+                updateNoticeCards()
+            }
             if settings.hotkeys != oldValue.hotkeys { applyHotkeys() }
             if settings.usageData != oldValue.usageData {
                 usage.setEnabled(settings.usageData)
@@ -1356,8 +1365,8 @@ final class AppModel: ObservableObject {
             }
         }
 
-        server.onTVAppVersion = { [weak self] version in
-            Task { @MainActor [weak self] in self?.tvAppReported(version) }
+        server.onTVAppVersion = { [weak self] version, host in
+            Task { @MainActor [weak self] in self?.tvAppReported(version, from: host) }
         }
         shareLatestTVAppVersion()
 
@@ -1577,6 +1586,21 @@ final class AppModel: ObservableObject {
         xboxSignedIn = false
     }
 
+    /// PSN hesabı ya da eşleşmiş PS5 kayıtlı: Ayarlar › Konsol'da "PSN'den çıkış yap ve hesabı sıfırla" görünür.
+    var canSignOutPSN: Bool { !isXbox && (accountId != nil || console != nil) }
+
+    /// "PSN'den çıkış yap ve hesabı sıfırla" (iPhone signOutPSN, Android PsnSignOutRow ve Windows SignOutPsn ile aynı):
+    /// çeviri durur; ikinci hesabın kimliği, PS5 eşleşmesi (PS5 o hesaba bağlıdır) ve giriş şifresi bu Mac'ten silinir.
+    /// TV, Xbox ve çeviri ayarları kalır. Başka PSN hesabıyla girmek isteyen eskiden kurulumu baştan almak zorundaydı.
+    func signOutPSN() {
+        stop()
+        [StoreKey.accountId, StoreKey.console, StoreKey.loginPasscode].forEach(store.remove)
+        accountId = nil
+        console = nil
+        hasLoginPasscode = false
+        RemotePlayLog.write("PSN hesabından çıkıldı; PS5 eşleşmesi silindi")
+    }
+
     /// Konsol Xbox ama Microsoft girişi ya da Xbox seçimi eksik: Ayarlar'da "Xbox'ı bağla" görünür.
     /// Görüntü seçilen pencereden okunuyorsa Xbox'a bağlanılmaz, bağlama gerekmez (#853).
     var needsXboxLink: Bool { isXbox && !readsXboxWindow && (!xboxSignedIn || xboxConsole == nil) }
@@ -1755,9 +1779,22 @@ final class AppModel: ObservableObject {
     /// TV uygulaması altyazı akışına bağlandı ve sürümünü bildirdi (boş: 0.9.69'den eski, sürüm bildirmeyen uygulama).
     /// Eskiyse ana ekran "TV uygulamasını güncelle" der; geliştirici modu açık ve anahtar kayıtlıysa (LG) ya da TV'ye
     /// ulaşılıyorsa (Samsung, Android TV) güncelleme hemen, sorulmadan kurulur (önceki sürüm denetimiyle aynı yol).
-    func tvAppReported(_ version: String) {
+    ///
+    /// `host`: sürümü bildiren TV'nin adresi (bilinmiyorsa boş). Aynı ağda iki TV varken (LG ve Android TV) öbür TV'nin
+    /// uygulaması bağlanınca bildirdiği sürüm seçili TV'ninki sanılıyor, seçili TV'ye güncelleme kurulmaya çalışılıyor ve
+    /// kurulum önerisi kalkmıyordu (X, beta.105). Öneriler yalnız seçili TV'yi ilgilendirir; bir TV uygulaması bağlanınca
+    /// "uygulama yok" bilgisi kalkar (yeniden kurma istendiyse kalır). iPhone, Windows ve Android ile aynı.
+    func tvAppReported(_ version: String, from host: String = "") {
         runningTVAppVersion = version
         shareLatestTVAppVersion()
+        if !lgReinstallRequested { tvAppMissing = false }
+        guard SubtitleServer.isFromSavedTV(reporter: host, saved: tv?.host) else {
+            if lastOtherTVReport != host {
+                SubtitleLog.write(SubtitleServer.otherTVReportLine(reporter: host, saved: tv?.host ?? "", version: version))
+            }
+            lastOtherTVReport = host
+            return
+        }
         if tv?.brand == .lg, lgRunningReported(version) { return }
         guard let bundled = bundledVersionForTV, SubtitleServer.isTVAppOutdated(reported: version, bundled: bundled) else {
             tvAppOutdated = nil
@@ -2513,6 +2550,7 @@ final class AppModel: ObservableObject {
             session = DemoStream()
         } else if readsWindow {
             RemotePlayLog.write("Çeviri başladı; görüntü bu Mac'teki Remote Play penceresinden (\(settings.remotePlayApp.rawValue))")
+            RemotePlayLog.write(RemotePlayCoexistence.windowModeLine(app: Self.remotePlayAppName(settings.remotePlayApp)))
             session = services.makeWindowStream(app: settings.remotePlayApp)
         } else if let captureTarget {
             RemotePlayLog.write("Çeviri başladı; seçilen pencere: \(captureTarget.processName) / \(captureTarget.title)")
@@ -2523,6 +2561,7 @@ final class AppModel: ObservableObject {
             session = made
         } else if console != nil, accountId != nil {
             if let console { RemotePlayLog.write("Çeviri başladı; PS5'e bağlanılıyor: \(console.name) \(console.host)") }
+            noteRunningRemotePlay(reason: nil)
             guard let made = makeConsoleSession(xbox: nil) else { return }
             session = made
         } else {
@@ -2546,7 +2585,7 @@ final class AppModel: ObservableObject {
             // Xbox çalışan oyunu bildirmez: Xbox için son seçilen oyun (Xbox penceresinden okurken de) kendiliğinden
             // kullanılır, hiç seçim yoksa Oyun karosu vurgulanır (`GameChoice.xboxNeedsGame`).
             let consoleName = isXbox ? nil : console.map { $0.name.isEmpty ? $0.host : $0.name }
-            gameChoice.start(console: consoleName, xbox: isXbox) { [weak self] in
+            gameChoice.start(console: consoleName, xbox: isXbox, readsPhone: { [weak self] in self?.settings.readsGamePhone ?? false }) { [weak self] in
                 guard let self else { return false }
                 return self.settings.askGame && self.settings.sharePool
             }
@@ -2572,6 +2611,21 @@ final class AppModel: ObservableObject {
                                        packs: settings.gamePacks, console: usageConsole))
         }
         applyHotkeys()
+    }
+
+    /// Günlükteki Remote Play uygulaması adı.
+    static func remotePlayAppName(_ app: RemotePlayApp) -> String {
+        switch app {
+        case .sony: "PS Remote Play"
+        case .chiaki: "chiaki-ng"
+        case .automatic: "PS Remote Play / chiaki-ng"
+        }
+    }
+
+    /// PS5 modunda bu Mac'te bir Remote Play uygulaması da açıksa günlüğe yazar (yalnız bakılır, dokunulmaz).
+    private func noteRunningRemotePlay(reason: String?) {
+        guard let running = services.runningRemotePlayApp() else { return }
+        RemotePlayLog.write(RemotePlayCoexistence.consoleConflictLine(app: running, reason: reason))
     }
 
     /// Konsola (PS5 ya da Xbox) bağlanan oturumu kurar; başlatmaz. "Çeviriyi başlat" ve "Yeniden bağlan" kullanır.
@@ -3262,7 +3316,11 @@ final class AppModel: ObservableObject {
             self?.subtitleOffTip.lineShown()
             self?.updateSubtitleOffTip()
             self?.addToHistory(source: source, translation: translation, origin: pipeline?.lastOrigin == "paket" ? .pack : .engine)
-            if let self { self.gameChoice.noteLine(fromPack: pipeline?.lastOrigin == "paket", packs: self.packs) }
+            // Paketler kapalıyken satır pakette yalnız oyunu tanımak için aranır (#1443; GameChoice.noteLine).
+            if let self {
+                let packsOff = !self.demoMode && !(self.settings.gamePacks && self.settings.sourceLanguage == "en" && self.settings.targetLanguage == "tr")
+                self.gameChoice.noteLine(fromPack: pipeline?.lastOrigin == "paket", packs: self.packs, identify: packsOff ? source : nil)
+            }
             self?.countUsageLine(fromPack: pipeline?.lastOrigin == "paket")
             if let box = pipeline?.lastBox { self?.lastSubtitleBox = box }
         }
@@ -3324,6 +3382,14 @@ final class AppModel: ObservableObject {
         pipeline?.findsPhone = Self.findsGamePhone(running: pipeline != nil, game: gameChoice.game?.name)
         // GTA 6'nın altyazısı beyazdır: telefon bulunamasa da sohbet balonları (açık zeminde koyu yazı) altyazı olmaz.
         pipeline?.lightInkGame = pipeline?.findsPhone ?? false
+        updateNoticeCards()
+    }
+
+    /// GTA 6'nın sağ alttaki bildirim kartı (gelen arama, mesaj) altyazı alanından bağımsız kendi yerinde çevrilir: oyun
+    /// GTA 6 iken ve ekran yazısı ya da telefon çevirisi açıkken (`NoticeCard`, #1443; iPhone, Windows, Android aynı).
+    private func updateNoticeCards() {
+        pipeline?.findsNoticeCards = NoticeCard.enabled(running: pipeline != nil, game: gameChoice.game?.name,
+                                                        screenText: settings.autoScreenText, phone: settings.readsGamePhone)
     }
 
     /// Altyazı hattı telefonu arar mı: çeviri sürüyor ve oyun GTA 6 (telefon ayarından bağımsız, #1282).
@@ -3486,7 +3552,8 @@ final class AppModel: ObservableObject {
     /// Yapay zekâ anahtarı örnek bir satırla denenir. Anahtar kabul edildiyse (bakiye bitmiş ya da model adı yanlış olsa
     /// da) Anahtarlık'a yazılır ve bu motor seçilir.
     func setAIKey(_ key: String, for provider: AIProvider) async -> Result<String, AIFailure> {
-        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Görünmez karakterler (araya giren boşluk, satır sonu, bölünmez boşluk…) her yerden silinir (DeepL ile aynı).
+        let key = DeepLKey.clean(key)
         SubtitleLog.write("API anahtarı testi başladı: \(provider.rawValue)")
         let result = await services.testAIKey(provider: provider, key: key, model: settings.model(for: provider))
         if case .failure(let error) = result {
@@ -3668,6 +3735,14 @@ final class AppModel: ObservableObject {
             // PS5'in kendi tarafındaki çökme ayrıca yazılır: kullanıcının günlüğünde nedeni görünsün (GitHub #519).
             if state == .disconnected(.consoleRemotePlayCrashed) {
                 SubtitleLog.write("PS5: Uzaktan Oynatma PS5'te çöktü (Remote Play on Console has crashed); PS5 tamamen kapatılıp açılmalı")
+            }
+            // Kendi PS5 oturumumuz başka bir Uzaktan Oynatma yüzünden bittiyse ve bu Mac'te resmi uygulama açıksa yazılır:
+            // iki bağlantı PS5'te çakışıyor (resmi uygulamanın "kendiliğinden kapanması" bundan olabilir; Windows ile aynı).
+            if sessionIsConsole, !isXbox, case .disconnected(let reason) = state {
+                switch reason {
+                case .inUse, .consoleClosed, .consoleClosedRepeatedly: noteRunningRemotePlay(reason: reason.logName)
+                default: break
+                }
             }
         }
         sessionState = state
@@ -3947,6 +4022,8 @@ final class AppModel: ObservableObject {
         // Yapışık çeviri: pencere yakalaması her kareyi çapaya kendisi verir (okuma sıklığından bağımsız, saniyede 30);
         // konsoldan okunurken kare burada verilir.
         if let anchor = phoneAnchor, capturedWindow?.trackAnchor !== anchor { anchor.feed(frame, at: capturedAt) }
+        // "Menülerde Türkçeyi yanına yaz" kapalıyken (varsayılan) arayüz yazısı yerinde örtülür (Windows ve Android aynı).
+        regionWatcher?.writesBeside = settings.screenTextBeside
         regionWatcher?.offer(frame, areas: areas, phone: pose, capturedAt: capturedAt)
         // Ekranda menü açık (otomatik ekran yazısı menü durumunda): altyazı okunur ama gönderilmez, bekletilir; menü
         // kapanınca bekletilen konuşma satırı gönderilir (MenuHeldSender, #1240). Eskiden menüde altyazı hiç okunmuyordu;

@@ -71,11 +71,26 @@ public static class OverlayPlacement
     /// Türkçenin altından görünüyordu (X, MertTurna19). Öbür yerleşimlerde ve önceki satırlarda koyuluk aynen geçerli (önceki
     /// satır %83'ü). Mac/iPhone OverlayCover.boxOpacity, TV app.js ownBackground ve OBS katmanı aynı kural.
     /// </summary>
+    /// <remarks>
+    /// "Zeminsiz" (koyuluk 0) hiçbir yerleşimde zemin çizmez: beta.105'te (#1378) "Örtsün" (varsayılan yerleşim) zeminsiz
+    /// seçimi de tam opak kutuya çeviriyordu, saydam isteyen kullanıcı gri/siyah kutu görüyordu (X, beta.105).
+    /// </remarks>
     public static double BoxOpacity(int background, bool covering, bool current)
     {
+        var percent = Math.Clamp(background, 0, 100);
+        if (percent == 0) return 0;
         if (covering && current) return 1;
-        return Math.Clamp(background, 0, 100) / 100.0 * (current ? 1 : 0.83);
+        return percent / 100.0 * (current ? 1 : 0.83);
     }
+
+    /// <summary>
+    /// Ayarlardaki "Koyuluk"un altına "Örtsün"de en yeni satırın hep tam koyu kaldığını söyleyen not çıksın mı (Mac/iPhone
+    /// OverlayCover.darknessFixedByCover, Android aynı). İki kullanıcı (X ve Google Play, beta.107) "zemin koyuluğu
+    /// ayarlanamıyor" dedi: "Örtsün"de en yeni satır her koyulukta tam opak (#1378), ayar ekranı bunu söylemiyordu. Örtüyü
+    /// koyuluğa göre açmak İngilizceyi geri getirir (testdata/frames: %80'de ΔL* ≈ 20, ancak %95 üstünde fark edilmez).
+    /// </summary>
+    public static bool DarknessFixedByCover(CouchSubs.Core.SubtitlePlacement placement, int background) =>
+        placement == CouchSubs.Core.SubtitlePlacement.Cover && background > 0;
 
     /// <summary>
     /// Kayıtlı yer ya da çalışma alanının altında ortada, %70 genişlikte. Kayıt bir ekranın adını taşıyorsa ve o ekran

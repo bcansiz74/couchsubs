@@ -126,7 +126,9 @@ public partial class SettingsView : UserControl
         ScreenTextHelp.IsChecked = settings.ScreenTextHelp;
         ScreenTextMenus.IsChecked = settings.ScreenTextMenus;
         ScreenTextOther.IsChecked = settings.ScreenTextOther;
+        ScreenTextBeside.IsChecked = settings.ScreenTextBeside;
         ScreenTextKindsPanel.Visibility = settings.AutoScreenText ? Visibility.Visible : Visibility.Collapsed;
+        ShowAutoScreenFullHint(settings);
         SetTextApart.IsChecked = settings.SetTextApart;
         GameAreaPresets.IsChecked = settings.GameAreaPresets;
         ShowPacks();
@@ -249,6 +251,7 @@ public partial class SettingsView : UserControl
             ConsolePs5Badge.Tone = Controls.ChipTone.Muted;
         }
         Ps5AddressActions.Visibility = !xbox && controller.Console is not null ? Visibility.Visible : Visibility.Collapsed;
+        PsnSignOutRow.Visibility = controller.CanSignOutPsn ? Visibility.Visible : Visibility.Collapsed;
         ConsoleXboxPanel.Visibility = xbox ? Visibility.Visible : Visibility.Collapsed;
         ConsoleXboxName.Text = controller.SelectedXboxConsole is { } console ? "  ·  " + (string.IsNullOrEmpty(console.Name) ? "Xbox" : console.Name) : "";
         // Microsoft hesap kartı (Mac DSAccountCard): girişliyse "Yeniden Giriş Yap" ve Diğer Giriş Yolları'nda Xbox seçimi ve çıkış.
@@ -284,6 +287,17 @@ public partial class SettingsView : UserControl
     private void OnSignOutXbox(object sender, RoutedEventArgs e)
     {
         controller.SignOutXbox();
+        ShowConsole();
+    }
+
+    /// <summary>"PSN'den çıkış yap ve hesabı sıfırla": telefonlardaki gibi önce onay sorulur.</summary>
+    private void OnSignOutPsn(object sender, RoutedEventArgs e)
+    {
+        var text = Localizer.Current;
+        var answer = MessageBox.Show(Host, text["The second PSN account and the PS5 pairing are removed from this computer. To translate again, sign in with Sony and pair the PS5 again."],
+            text["Sign out of PSN?"], MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.OK) return;
+        controller.SignOutPsn();
         ShowConsole();
     }
 
@@ -966,6 +980,16 @@ public partial class SettingsView : UserControl
         Update(s => s with { AutoScreenText = AutoScreenText.IsChecked == true });
     }
 
+    /// <summary>
+    /// Altyazı alanı Tam ekranken otomatik ekran yazısı çalışmaz (bkz. <see cref="UserSettings.ExtraAreasPausedByFullScreen"/>);
+    /// seçenekler tepki vermiyor sanılıyordu (#1385). Not yalnız o sırada görünür; Mac, iPhone ve Android aynı.
+    /// </summary>
+    private void ShowAutoScreenFullHint(UserSettings settings) =>
+        AutoScreenFullHint.Visibility = settings.ExtraAreasPausedByFullScreen ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>Nota tıklanınca Altyazı Alanı sayfası açılır.</summary>
+    private void OnAutoScreenFullHint(object sender, MouseButtonEventArgs e) => Sections.SelectedItem = AreaTab;
+
     /// <summary>Otomatik ekran yazısının türleri (bkz. <see cref="ScreenTextKind"/>).</summary>
     private void OnScreenTextKind(object sender, RoutedEventArgs e) => Update(s => s with
     {
@@ -973,6 +997,7 @@ public partial class SettingsView : UserControl
         ScreenTextHelp = ScreenTextHelp.IsChecked == true,
         ScreenTextMenus = ScreenTextMenus.IsChecked == true,
         ScreenTextOther = ScreenTextOther.IsChecked == true,
+        ScreenTextBeside = ScreenTextBeside.IsChecked == true,
     });
 
     private void OnSetTextApart(object sender, RoutedEventArgs e) => Update(s => s with { SetTextApart = SetTextApart.IsChecked == true });
@@ -1490,6 +1515,7 @@ public partial class SettingsView : UserControl
         ScreenTextHelp.IsChecked = defaults.ScreenTextHelp;
         ScreenTextMenus.IsChecked = defaults.ScreenTextMenus;
         ScreenTextOther.IsChecked = defaults.ScreenTextOther;
+        ScreenTextBeside.IsChecked = defaults.ScreenTextBeside;
     }
 
     /// <summary>TV durumu noktası: bağlı yeşil, yeniden bağlanıyor amber, bekliyor gri.</summary>
@@ -1608,7 +1634,8 @@ public partial class SettingsView : UserControl
     private void ShowMiniSubtitle()
     {
         var style = controller.Settings.Style;
-        var alpha = (byte)Math.Round(Math.Clamp(style.Background, 0, 100) / 100.0 * 255);
+        // Zemin TV'deki gibi (OverlayPlacement.BoxOpacity): "Örtsün"de tek (en yeni) satır her koyulukta tam opak.
+        var alpha = (byte)Math.Round(OverlayPlacement.BoxOpacity(style.Background, style.Placement == SubtitlePlacement.Cover, current: true) * 255);
         MiniSubtitle.Background = new SolidColorBrush(SpeakerText.Rgb(style.BackgroundRgb, alpha));
         MiniSubtitleText.Foreground = new SolidColorBrush(SpeakerText.Rgb(style.TextRgb));
         // Kaydırıcıdaki boy (16–50) yarıya (Mac ile aynı önizleme).
@@ -1757,6 +1784,7 @@ public partial class SettingsView : UserControl
             _ => PresetBottom,
         }).IsChecked = true;
         CustomPanel.Visibility = settings.AreaPreset == AreaPreset.Custom ? Visibility.Visible : Visibility.Collapsed;
+        ShowAutoScreenFullHint(settings);
         var (position, height) = settings.Region.VerticalPercent();
         VerticalPosition.Value = Math.Clamp(Math.Round(position), VerticalPosition.Minimum, VerticalPosition.Maximum);
         AreaHeight.Value = Math.Clamp(Math.Round(height), AreaHeight.Minimum, AreaHeight.Maximum);

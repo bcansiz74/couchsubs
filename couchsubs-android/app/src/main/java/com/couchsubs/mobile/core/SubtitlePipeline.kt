@@ -88,9 +88,15 @@ class SubtitlePipeline(
         fun holdsCandidate(candidate: ScreenPhoneCard.Handset?, since: Long, now: Long): Boolean =
             candidate != null && now >= since && now - since < CANDIDATE_HOLD_MS
 
+        /**
+         * [glowing]: açık telefon son yerinde ekran ışığıyla tutuluyor ([PhoneGlowKeeper], #1443): telefon bırakılmaz,
+         * ıskalar [GamePhoneTracker.MISS_GRACE]'te durur; ışık tutmayınca (süre doldu, telefon indirildi) ilk ıskada kalkar
+         * (izleyiciyle aynı süre).
+         */
         fun heldPhone(found: ScreenPhoneCard.Handset?, shown: ScreenPhoneCard.Handset?,
-                      misses: Int): Pair<ScreenPhoneCard.Handset?, Int> {
+                      misses: Int, glowing: Boolean = false): Pair<ScreenPhoneCard.Handset?, Int> {
             if (found != null) return found to 0
+            if (shown != null && glowing) return shown to minOf(misses + 1, GamePhoneTracker.MISS_GRACE)
             if (shown == null || misses >= GamePhoneTracker.MISS_GRACE) return null to 0
             return shown to misses + 1
         }
@@ -193,6 +199,8 @@ class SubtitlePipeline(
     private val stickyRows = StickyRows()
     /** Kamerayla kayan yazı (plaka, tabela) altyazı alanına girse de altyazı sayılmaz ([SceneMotion]). */
     private val sceneMotion = SceneMotion()
+    /** Az önce sahne yazısı sayılıp atılan satırın başka okunuşu altyazı olmaz ([SceneTextMemory], #1411). */
+    private val sceneMemory = SceneTextMemory()
     /** Bu oturumda kesin altyazının okunduğu yükseklikler: oradaki kısa satır sahne yazısı sayılmaz ([SceneText]). */
     private val subtitleBand = SubtitleBand()
     /** Oyunun altyazısı koyu yazı mı (açık zemindeki koyu yazı kuralı o oturumda kapanır, [InkTone]; GitHub #1124). */
@@ -307,6 +315,8 @@ class SubtitlePipeline(
     /** Altyazı sayılmayan satırların neden başına sayacı ([RejectTally]; beta.103 kaçan altyazı). */
     private val rejects = RejectTally()
     private val mission = MissionLine()
+    /** Görev kutusunda tutulan satır günlüğe bir kez yazıldı (görev kalkınca yeniden). */
+    private var missionClaimLogged = false
     /** TV'ye son bildirilen görev satırı yeri ([MissionLine.clearance]). */
     private var sentClearance: TextBox? = null
     /** Düşürülen ya da bekletilen satırın nedeni, sınırlı ve tekrarsız ([DropLog]). */
@@ -428,16 +438,33 @@ class SubtitlePipeline(
     var packHits = 0
         private set
 
+    /** Günlüğe yazılmış son bildirim kartı (her karede yeniden yazılmasın). */
+    private var loggedCard = ""
+
+    /** Bulunan bildirim kartları günlüğe (yazısı değişince bir kez): yazısı, karedeki yeri ve altyazı sayılmadığı. */
+    private fun logCards(cards: List<Pair<Reading, TextBox>>) {
+        val line = cards.joinToString("; ") { (block, card) ->
+            "\"${excerpt(block.lines.joinToString(" / ") { it.text })}\" sağda açık kart (" +
+                String.format(java.util.Locale.ROOT, "x %.2f-%.2f, y %.2f-%.2f", card.left, card.right, card.top, card.bottom) + ")"
+        }
+        val fresh = synchronized(lock) { (line != loggedCard).also { loggedCard = line } }
+        if (fresh && line.isNotEmpty()) onLog?.invoke("bildirim kartı: $line, altyazı sayılmadı; kart kendi yerinde çevrilecek")
+    }
+
     /**
      * Bir karenin okuması ve okunan alanın karedeki yeri. [signature]: bölgenin izi ([RegionSignature.of]); okuma boş
      * dönse de satırın yeri değişmediyse satır silinmez (parlak zemin). [darkInk]: okunan alanın görüntüsünde satır kutusu
      * açık zeminde koyu yazı mı ([InkTone.sampler]; kâğıt ilan altyazı değildir, GitHub #1124). [packageLook]: satırın
      * görünüşü ([PackageText.sampler]; ürün/ambalaj yazısı altyazı değildir). [unconfirmed]: [phone] doğrulanmamış aday
-     * ([CANDIDATE_HOLD_MS]); ekranındaki satırlar yine altyazı sayılmaz, günlükte "telefon adayı" yazılır.
+     * ([CANDIDATE_HOLD_MS]); ekranındaki satırlar yine altyazı sayılmaz, günlükte "telefon adayı" yazılır. [noticeCard]:
+     * GTA 6'nın sağ alttaki bildirim kartının karedeki yeri ([NoticeCard.sampler]; blok kutusu karede); verilirse kart
+     * blokları sahne yazısı süzgeçlerinden önce ayrılır, kartın tamamı "auto-notice-<n>" olur (#1443). Uygulama oyun GTA 6
+     * iken ve ekran yazısı ya da telefon çevirisi açıkken verir (Mac/iPhone ve Windows: findsNoticeCards).
      */
     fun process(raw: Reading, area: TextBox, signature: ByteArray? = null, capturedAt: Long? = null, ocrMs: Int? = null,
                 phone: ScreenPhoneCard.Handset? = null, reused: Boolean = false, darkInk: ((TextBox) -> Boolean)? = null,
-                packageLook: ((TextBox, List<TextBox>) -> PackageText.Look?)? = null, unconfirmed: Boolean = false) {
+                packageLook: ((TextBox, List<TextBox>) -> PackageText.Look?)? = null, unconfirmed: Boolean = false,
+                noticeCard: ((TextBox) -> TextBox?)? = null) {
         frameAt = capturedAt
         frameOcrMs = ocrMs
         synchronized(lock) {
@@ -468,7 +495,12 @@ class SubtitlePipeline(
             }
             if (kept.size < seen.lines.size) {
                 val text = seen.lines.filter { it !in kept }.joinToString(" ") { it.text }
-                val fresh = synchronized(lock) { (text != loggedPhone).also { loggedPhone = text } }
+                val fresh = synchronized(lock) {
+                    if (!unconfirmed) {
+                        sceneMemory.remember(seen.lines.filter { it !in kept }.map { it.text }, SceneTextMemory.PHONE_REASON, now())
+                    }
+                    (text != loggedPhone).also { loggedPhone = text }
+                }
                 val excerpt = if (text.length > 120) text.take(120) + "…" else text
                 if (fresh) onLog?.invoke(
                     if (unconfirmed) "telefon adayı: \"$excerpt\" telefon doğrulanana dek bekletildi, altyazı sayılmadı"
@@ -483,7 +515,16 @@ class SubtitlePipeline(
             if (fresh) onLog?.invoke("kendi altyazısı: \"$excerpt\" karede okundu, " +
                 "yok sayıldı (görüntü kaynağı CouchSubs'ın OBS katmanını da içeriyor; OBS'te Kaynak projektörünü seçin)")
         }
-        val rows = seen.withoutButtonPrompts().withoutOcrNoise().joiningRows()
+        var rows = seen.withoutButtonPrompts().withoutOcrNoise().joiningRows()
+        // Sağ alttaki bildirim kartı (#1443) görev/HUD, sahne yazısı ve koyu yazı (kâğıt/tabela) süzgeçlerinden önce
+        // ayrılır: altyazı alanı kartı kesse de kartın tamamı kendi yerinde çevrilir ([NoticeCard]).
+        var cards: List<Pair<Reading, TextBox>> = emptyList()
+        if (noticeCard != null) {
+            val split = NoticeCard.split(rows, area, noticeCard)
+            rows = split.kept
+            cards = split.cards
+            logCards(cards)
+        }
         // Menünün geçmiş listesi ([Reading.isHistoryList]; sabit satır süzgecinden önce: liste bir satır kayınca yalnız yeni
         // satır "sabit değil" kalıp altyazı seçiliyordu): hiçbir satırı altyazı olmaz, konuşan adlı satırı menü durumunu
         // bitirmez, bekçi de listeden satır çevirmez.
@@ -497,14 +538,29 @@ class SubtitlePipeline(
         var noticeAreas: List<ExtraArea> = emptyList()
         var filteredRows = Reading(emptyList())
         val reading = synchronized(lock) {
+            // Görev sayılmış satır (kendi kutusunda gösteriliyor) tek başına kalsa ya da ıskadan sonra dönse de altyazı olmaz
+            // ([MissionLine.claim]); görev satırı olarak görülmüş sayılır.
+            val (unclaimed, claimed) = mission.claim(rows, area)
+            if (claimed.isNotEmpty() && !missionClaimLogged) {
+                missionClaimLogged = true
+                onLog?.invoke("görev satırı: \"${excerpt(claimed.joinToString(" ") { it.text })}\" görev kutusunda kalıyor, altyazı sayılmadı")
+            } else if (claimed.isEmpty() && mission.region == null) {
+                missionClaimLogged = false
+            }
             // Kamerayla kayan yazı (plaka, tabela, dükkân adı) altyazı değildir ([SceneMotion], GitHub #1259).
-            val moving = sceneMotion.filter(stickyRows.filter(rows, now()), area, now())
+            val moving = sceneMotion.filter(stickyRows.filter(unclaimed, now()), area, now())
             for (line in sceneMotion.removed) logSceneText(line.text, SceneMotion.REASON)
             // Hareketsiz ürün/ambalaj yazısı (bira kutusu, süt kartonu) altyazı değildir ([PackageText], Sinan Bey beta.101).
             val (filtered, packaged) = PackageText.filter(moving, area, packageLook)
             for (line in packaged) logSceneText(line.text, PackageText.REASON)
+            // Az önce sahne yazısı (plaka, tabela, telefon mesajı) sayılıp atılan satırın başka okunuşu ([SceneTextMemory], #1411).
+            // Satırlarının çoğu böyle çıkarılan bloğun (tabela, kitap kapağı, telefon sohbeti) kalan satırı da çıkarılır;
+            // konuşan adlı satır ve altyazının okunduğu yükseklik hariç ([SceneTextMemory.leftovers]).
+            val remembered = sceneMemory.filter(filtered, now(), area, subtitleBand)
+            for ((line, first) in sceneMemory.removed) logSceneText(line.text, "${SceneTextMemory.REASON} ($first)")
+            for ((line, first) in sceneMemory.leftovers) logSceneText(line.text, "${SceneTextMemory.BLOCK_REASON} ($first)")
             filteredRows = filtered
-            if (mission.observe(stickyRows.removed, area, now())) {
+            if (mission.observe(stickyRows.removed + claimed, area, now())) {
                 missionChanged = true
                 missionRegion = mission.region
             }
@@ -529,21 +585,25 @@ class SubtitlePipeline(
             val darkBlocks = mutableListOf<Reading>()
             darkInkStyle.lightInk = lightInkGame
             if (listed) logSceneText(rows.text, Reading.LIST_REASON)
-            (if (listed) Reading.Empty else filtered).subtitleBlock(area, subtitleBand, notices = { block ->
+            (if (listed) Reading.Empty else remembered).subtitleBlock(area, subtitleBand, notices = { block ->
                 edge.add(Reading(block.lines.map { it.copy(box = it.box?.placedIn(area)) }))
             }, age = { stickyRows.unchangedMs(it, readAt) }, stale = { block -> staleTexts += block.lines.map { it.text } },
                 darkInk = if (darkInkStyle.isGameStyle) null else darkInk) { block, reason ->
+                sceneMemory.remember(block.lines.map { it.text }, reason, readAt)
                 if (reason == InkTone.REASON) darkBlocks += block
                 logSceneText(block.text, reason)
                 onSceneTextDropped?.invoke(reason)
             }.also {
                 for (block in darkBlocks) {
-                    if (darkInkStyle.observe(block, area)) onLog?.invoke(
-                        "koyu yazılı altyazı: bu oyunun altyazısı koyu yazı sayıldı, açık zemindeki koyu yazı bu oturumda atılmıyor")
+                    if (darkInkStyle.observe(block, area)) {
+                        sceneMemory.forget(InkTone.REASON)
+                        onLog?.invoke(
+                            "koyu yazılı altyazı: bu oyunun altyazısı koyu yazı sayıldı, açık zemindeki koyu yazı bu oturumda atılmıyor")
+                    }
                 }
                 logStale(staleTexts)
                 subtitleBand.record(it, area)
-                if (notices.observe(edge, now())) {
+                if (notices.observe(edge, now(), cards.map { it.second })) {
                     noticesChanged = true
                     noticeAreas = notices.areas
                 }
@@ -1133,6 +1193,7 @@ class SubtitlePipeline(
         pairs.clear()
         stickyRows.reset()
         sceneMotion.reset()
+        sceneMemory.reset()
         subtitleBand.reset()
         darkInkStyle.reset()
         loggedSceneText.clear()
@@ -1140,11 +1201,13 @@ class SubtitlePipeline(
         settled.reset()
         loggedStale = ""
         mission.reset()
+        missionClaimLogged = false
         if (sentClearance != null) {
             sentClearance = null
             sender.sendObjective(null)
         }
         notices.reset()
+        loggedCard = ""
         echo?.reset()
         loggedOwn = null
         loggedPhone = null

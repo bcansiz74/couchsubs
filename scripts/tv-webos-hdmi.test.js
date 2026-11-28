@@ -149,7 +149,7 @@ test('webOS HDMI: sağlam görüntüye dokunulmaz (sayaç ilerlese de ilerlemese
     assert.strictEqual(tv.videos.length, 1, moving ? 'sayaç ilerlerken' : 'sayaç hiç ilerlemezken');
     assert.strictEqual(tv.video.attributes.src, undefined);
     assert.strictEqual(tv.video.children[0].attributes.src, 'ext://hdmi:3');
-    assert.match(tv.platform.diagnostics(), /^hdmi playing rs4 1920x1080 t[+=] · snd on sx no · webOS 7\.4\.0 55NANO756PA cr79 · scr [^ ]+ dpr [0-9.]+ vp 1920 iw [0-9]+x[0-9]+$/);
+    assert.match(tv.platform.diagnostics(), /^hdmi playing rs4 1920x1080 t[+=] · snd on sx no · webOS 7\.4\.0 55NANO756PA cr79 · scr [^ ]+ dpr [0-9.]+ vp 1920 iw [0-9]+x[0-9]+ · mode in-app$/);
   }
 });
 
@@ -504,7 +504,8 @@ test('webOS HDMI: ses çıkışı ve ses düzeyi açılışta bir kez okunur, g�
     return null;
   } });
   tv.platform.init();
-  assert.strictEqual(lunaCalls(tv, 'settingsservice').length, 2, 'soundOutput ve soundOutputDigital');
+  assert.strictEqual(tv.sent.filter((c) => c.uri.indexOf('settingsservice') >= 0 && c.params.category === 'sound').length, 2,
+    'soundOutput ve soundOutputDigital');
   assert.strictEqual(lunaCalls(tv, 'com.webos.audio/getVolume').length, 1);
   const before = lunaCalls(tv, 'com.webos.audio').length + lunaCalls(tv, 'settingsservice').length;
   tv.show(2);
@@ -1166,4 +1167,85 @@ test('webOS findConsolePort: seçilen giriş, adı ve görüntü gelmezse sıray
   reply.devices = inputs([1, 'HDMI 1', false], [2, 'HDMI 2', false]);
   tv.platform.findConsolePort((...args) => { result = JSON.parse(JSON.stringify(args)); });
   assert.deepStrictEqual(result, [null, null, null, []]);
+});
+
+// LG siyah ekran (X, 27 Kas; LG C6 2026, webOS 26 ve güncellemeden sonra başka LG'ler; günlük yoktu): HDMI katmanının
+// durumu, TV'nin sürümü/modeli ve görüntü modu bilgisayarın/telefonun günlüğüne gider.
+test('webOS HDMI günlüğü: açılışta TV satırı (webOS, model, mod), ilk kare, hata, görüntüsüz giriş ve arkaya düşme yazılır', () => {
+  const tv = startTv();
+  const lines = [];
+  tv.window.COUCHSUBS_TVLOG = (text) => lines.push(text);
+  tv.advance(2100);
+  const system = lines.filter((l) => /^tv /.test(l));
+  assert.strictEqual(system.length, 1, JSON.stringify(lines));
+  assert.match(system[0], /^tv webOS 7\.4\.0 55NANO756PA cr79 · mode in-app · scr /);
+  assert.match(tv.platform.diagnostics(), / · webOS 7\.4\.0 55NANO756PA cr79 · scr .* · mode in-app$/);
+
+  // Görüntüsüz giriş: 8 sn'den sonra <video> başına bir kez.
+  tv.show(2);
+  tv.advance(14000);
+  const none = lines.filter((l) => /^hdmi no picture 2 rs0 /.test(l));
+  assert.strictEqual(none.length, 1, JSON.stringify(lines));
+
+  tv.show(3);
+  tv.advance(500);
+  tv.video.start();
+  assert.ok(lines.some((l) => /^hdmi picture 3 1920x1080 rs4 ready after \d+ms$/.test(l)), JSON.stringify(lines));
+  assert.strictEqual(lines.filter((l) => /^hdmi picture /.test(l)).length, 1, 'yalnız ilk kare');
+
+  tv.video.error = { code: 3 };
+  tv.video.fire('error');
+  assert.ok(lines.includes('hdmi error 3 code 3'), JSON.stringify(lines));
+
+  tv.hide();
+  tv.hide();
+  tv.unhide();
+  assert.deepStrictEqual(lines.filter((l) => /^page /.test(l)), ['page hidden (hdmi playing)', 'page visible']);
+});
+
+// X, 28 Kas (webOS 10.3.2-33): "çeviri başlayınca ekran kararıyor", "uygulama açılınca oyun modu ve HGiG gidiyor".
+// Günlükte TV'nin görüntü modu ve enerji tasarrufu yoktu. Açılışta bir kez abone olunur; değişiklik TV'den gelir,
+// görüntü oynarken yeni istek yapılmaz.
+test('webOS günlüğü: TV\'nin görüntü modu ve enerji tasarrufu açılışta abonelikle okunur, değişince yazılır', () => {
+  const tv = startTv({ luna: (uri, params) => {
+    if (uri.indexOf('settingsservice') < 0 || params.category !== 'picture') return null;
+    const key = params.keys[0];
+    if (key === 'pictureMode') return { returnValue: true, subscribe: true, settings: { pictureMode: 'standard' } };
+    return { returnValue: false, errorCode: -32604, errorText: 'denied' };
+  } });
+  const lines = [];
+  tv.window.COUCHSUBS_TVLOG = (text) => lines.push(text);
+  tv.platform.init();
+  const asks = tv.sent.filter((c) => c.uri.indexOf('settingsservice') >= 0 && c.params.category === 'picture');
+  assert.deepStrictEqual(asks.map((c) => c.params.keys[0]), ['pictureMode', 'energySaving']);
+  assert.ok(asks.every((c) => c.params.subscribe === true), 'abonelik');
+  assert.ok(lines.includes('tv picture pictureMode standard'), JSON.stringify(lines));
+  assert.ok(lines.includes('tv picture energySaving denied -32604'), JSON.stringify(lines));
+
+  const before = tv.sent.length;
+  tv.show(2);
+  tv.video.start();
+  // TV görüntü başlayınca modu kendisi değiştirir (HDR): abonelikten gelir, bir kez yazılır.
+  const bridge = tv.window.__picture_pictureMode;
+  bridge.onservicecallback(JSON.stringify({ returnValue: true, settings: { pictureMode: 'hdrStandard' } }));
+  bridge.onservicecallback(JSON.stringify({ returnValue: true, settings: { pictureMode: 'hdrStandard' } }));
+  tv.advance(10 * 60000);
+  assert.strictEqual(lines.filter((l) => /^tv picture pictureMode /.test(l)).length, 2, JSON.stringify(lines));
+  assert.ok(lines.includes('tv picture pictureMode hdrStandard'));
+  assert.strictEqual(tv.sent.filter((c) => c.uri.indexOf('settingsservice') >= 0).length,
+    tv.sent.slice(0, before).filter((c) => c.uri.indexOf('settingsservice') >= 0).length, 'görüntü oynarken okunmaz');
+  assert.strictEqual(tv.videos.length, 1, 'görüntüye dokunulmaz');
+  assert.match(tv.platform.diagnostics(), / · mode in-app · pic hdrStandard es denied -32604$/);
+});
+
+test('webOS günlüğü: görüntü modu sürekli değişse de en çok sekiz satır yazılır', () => {
+  const tv = startTv({ luna: () => null });
+  const lines = [];
+  tv.window.COUCHSUBS_TVLOG = (text) => lines.push(text);
+  tv.platform.init();
+  const bridge = tv.window.__picture_pictureMode;
+  for (let i = 0; i < 20; i++) {
+    bridge.onservicecallback(JSON.stringify({ returnValue: true, settings: { pictureMode: i % 2 ? 'game' : 'hdrGame' } }));
+  }
+  assert.strictEqual(lines.filter((l) => /^tv picture pictureMode /.test(l)).length, 8);
 });

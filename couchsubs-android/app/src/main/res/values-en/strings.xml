@@ -347,6 +347,7 @@
     <string name="settings_screen_text_mission">Mission and objective text</string>
     <string name="settings_screen_text_help">Help boxes and actions (button prompts)</string>
     <string name="settings_screen_text_menus">Menus (pause, map, settings)</string>
+    <string name="settings_screen_text_beside">Write the translation beside menu text</string>
     <string name="settings_screen_text_other">Other on-screen text</string>
     <string name="settings_screen_text_manual">Translate the screen always translates everything.</string>
     <string name="settings_set_text_apart_short">On-screen text keeps its own colours and place, and never looks like the subtitle box.</string>
@@ -391,7 +392,7 @@
     <string name="settings_background_area">Background area</string>
     <string name="settings_background_fit">Fit the text</string>
     <string name="settings_background_band">Full-width band</string>
-    <string name="settings_background_note">Choose Dark under Subtitle Appearance to fully hide the English subtitle in the game. A full-width band also covers the sides.</string>
+    <string name="settings_background_note">A full-width band also covers the sides of the English subtitle.</string>
     <string name="settings_target">Subtitle target</string>
     <string name="settings_placement">Subtitle position on TV</string>
     <string name="settings_placement_cover">Cover</string>
@@ -628,6 +629,7 @@
     <string name="xbox_error_no_first_frame">No picture came from the Xbox. Trying once more…</string>
     <string name="xbox_error_server_closed">The Xbox closed the stream. Reconnecting…</string>
     <string name="xbox_stopped_no_picture">No picture came from the Xbox, so translation stopped. On the Xbox, check that remote play is on in Settings › Devices &amp; connections › Remote features, connect the Xbox with a network cable if you can (or restart it), then start translation again.</string>
+    <string name="xbox_stopped_stuck_picture">The Xbox sent sound but no picture: its picture stream is stuck. Turn the Xbox fully off by holding the power button for 10 seconds (waking it from sleep isn\'t enough), turn it back on, then start translation again.</string>
     <string name="xbox_stopped_dropped">The Xbox connection dropped. Press Reconnect; if it keeps dropping, connect the Xbox with a network cable or restart it.</string>
     <string name="xbox_connection_lost">The Xbox stream stopped (%1$s). Start translation again; if it keeps stopping, restart the Xbox.</string>
     <string name="xbox_stopped_service">Your Xbox couldn\'t start its remote play service. Turn the Xbox fully off by holding the power button for 10 seconds, turn it back on, check that Remote features are on, then try again.</string>
@@ -812,6 +814,7 @@
     <string name="set_color_red">Red</string>
     <string name="set_color_blue">Blue</string>
     <string name="set_darkness">Darkness</string>
+    <string name="set_darkness_cover_note">With Cover, the newest line\'s box always stays fully dark so the English subtitle can\'t show through. Darkness applies to earlier lines and to the other placements.</string>
     <string name="set_darkness_medium">Medium</string>
     <string name="set_text_color">Text Color</string>
     <string name="set_character_name">Character Name</string>
@@ -829,6 +832,7 @@
     <string name="set_reading">Subtitle reading</string>
     <string name="set_auto_screen">Translate On-Screen Text Automatically</string>
     <string name="set_auto_screen_note">Objectives, menus and other text on the screen.</string>
+    <string name="set_auto_screen_full_note">Doesn\'t work while the subtitle area is Full screen; pick the bottom area in Subtitle Area to turn it on.</string>
     <string name="set_auto_phone">Translate the GTA 6 Phone</string>
     <string name="set_auto_phone_note">Each message is translated over its own bubble.</string>
     <string name="set_apart">Set On-Screen Text Apart from Subtitles</string>

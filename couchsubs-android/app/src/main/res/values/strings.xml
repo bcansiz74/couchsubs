@@ -354,6 +354,7 @@
     <string name="settings_screen_text_mission">Görev ve hedef yazısı</string>
     <string name="settings_screen_text_help">Yardım kutuları ve eylemler (tuş ipuçları)</string>
     <string name="settings_screen_text_menus">Menüler (duraklatma, harita, ayarlar)</string>
+    <string name="settings_screen_text_beside">Menülerde Türkçeyi yanına yaz</string>
     <string name="settings_screen_text_other">Diğer ekran yazıları</string>
     <string name="settings_screen_text_manual">Ekranı çevir her zaman her şeyi çevirir.</string>
     <string name="settings_set_text_apart_short">Ekran yazıları kendi rengini ve yerini korur, altyazı kutusuna benzemez.</string>
@@ -398,7 +399,7 @@
     <string name="settings_background_area">Arka plan alanı</string>
     <string name="settings_background_fit">Yazı kadar</string>
     <string name="settings_background_band">Tam genişlik bant</string>
-    <string name="settings_background_note">Oyundaki İngilizce altyazıyı tamamen gizlemek için Altyazı Görünümü\'nde Koyu\'yu seçin. Tam genişlik bant yanları da örter.</string>
+    <string name="settings_background_note">Tam genişlik bant İngilizce altyazının yanlarını da örter.</string>
     <string name="settings_target">Altyazı hedefi</string>
     <string name="settings_placement">TV\'de altyazının yeri</string>
     <string name="settings_placement_cover">Örtsün</string>
@@ -637,6 +638,7 @@
     <string name="xbox_error_no_first_frame">Xbox\'tan görüntü gelmedi. Bir kez daha deneniyor…</string>
     <string name="xbox_error_server_closed">Xbox yayını kapattı. Yeniden bağlanılıyor…</string>
     <string name="xbox_stopped_no_picture">Xbox\'tan görüntü gelmedi, çeviri durdu. Xbox\'ta Ayarlar › Cihazlar ve bağlantılar › Uzak özellikler\'de uzaktan oynatmanın açık olduğunu denetleyin, olabiliyorsa Xbox\'u ağa kabloyla bağlayın (ya da yeniden başlatın), sonra çeviriyi yeniden başlatın.</string>
+    <string name="xbox_stopped_stuck_picture">Xbox ses gönderdi ama görüntü göndermedi: Xbox\'un görüntü yayını takılı kalmış. Xbox\'u güç düğmesine 10 sn basılı tutarak tamamen kapatıp açın (uykudan uyandırmak yetmez), sonra çeviriyi yeniden başlatın.</string>
     <string name="xbox_stopped_dropped">Xbox bağlantısı koptu. Yeniden bağlan\'a basın; sık kopuyorsa Xbox\'ı ağa kabloyla bağlayın ya da yeniden başlatın.</string>
     <string name="xbox_connection_lost">Xbox yayını durdu (%1$s). Çeviriyi yeniden başlatın; sürekli duruyorsa Xbox\'ı yeniden başlatın.</string>
     <string name="xbox_stopped_service">Xbox uzaktan oynatma hizmetini başlatamadı. Xbox\'ı güç düğmesine 10 sn basılı tutarak tam kapatıp açın, Uzak özelliklerin açık olduğunu denetleyin, sonra yeniden deneyin.</string>
@@ -821,6 +823,7 @@
     <string name="set_color_red">Kırmızı</string>
     <string name="set_color_blue">Mavi</string>
     <string name="set_darkness">Koyuluk</string>
+    <string name="set_darkness_cover_note">Örtsün\'de en yeni satırın kutusu, İngilizce altyazı alttan görünmesin diye hep tam koyudur. Koyuluk önceki satırlarda ve öbür yerleşimlerde geçerlidir.</string>
     <string name="set_darkness_medium">Orta</string>
     <string name="set_text_color">Yazı Rengi</string>
     <string name="set_character_name">Karakter Adı</string>
@@ -838,6 +841,7 @@
     <string name="set_reading">Altyazı okuma</string>
     <string name="set_auto_screen">Ekran Yazılarını Otomatik Çevir</string>
     <string name="set_auto_screen_note">Görev, menü ve ekrandaki diğer yazılar.</string>
+    <string name="set_auto_screen_full_note">Altyazı alanı Tam ekranken çalışmaz; açmak için Altyazı Alanı\'ndan alt bölgeyi seçin.</string>
     <string name="set_auto_phone">GTA 6 Telefonunu Çevir</string>
     <string name="set_auto_phone_note">Her mesaj kendi balonunun üstünde çevrilir.</string>
     <string name="set_apart">Ekran Yazılarını Altyazıdan Ayır</string>

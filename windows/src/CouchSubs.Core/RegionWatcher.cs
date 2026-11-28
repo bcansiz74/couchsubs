@@ -114,6 +114,11 @@ public sealed partial class RegionWatcher
         public double PhoneAspect = 16.0 / 9;
         /// <summary>Telefonun son okunduğu kare: liste kartlarının avatarı, rozeti ve seçim çerçevesi bundan kesilir (<see cref="PhoneListLook"/>).</summary>
         public Frame? PhoneFrame;
+        /// <summary>Telefonun bu açılışındaki izi (<see cref="PhonePrint"/>; PhoneMissing) ve ait olduğu açılış.</summary>
+        public int[]? PhonePrint;
+        /// <summary>Telefonun bu açılışındaki ekran ışığı (<see cref="CouchSubs.Core.PhoneGlow"/>; karanlık sahnede ışıklı ekran, yoksa null).</summary>
+        public PhoneGlow.Glow? PhoneGlow;
+        public CancellationToken? PhonePrintLifetime;
         public Frame? LastReadCrop;
         public TextBox[] Lines = [];
         public long LastFullCheck;
@@ -239,6 +244,48 @@ public sealed partial class RegionWatcher
     public bool SkipsTurkish { get; set; } = true;
     /// <summary>İngilizceden Türkçeye çeviride tuş çubuğu komutları, simgeleriyle birlikte, sözlükten gelir.</summary>
     public bool TranslatesUiCommands { get; set; }
+    /// <summary>
+    /// "Menülerde Türkçeyi yanına yaz" (ScreenTextBeside, varsayılan kapalı). Kapalıyken menü, görev, kart, yardım ve tuş
+    /// istemi Türkçesi özgün yazının kendi dikdörtgenine, o kutunun ölçülen zemininde örtülerek çizilir (InPlaceKind,
+    /// CoveredInPlace); oyun dünyasındaki tabela ve sahne yazısı (#1300) eskisi gibi kalır. Değişince satırların saklı kipi
+    /// unutulur. Mac/iPhone (RegionWatcher.writesBeside) ve Android aynı.
+    /// </summary>
+    public bool WritesBeside
+    {
+        get => writesBeside;
+        set
+        {
+            if (writesBeside == value) return;
+            writesBeside = value;
+            lock (rowPaints) rowPaints.Clear();
+            screenLock.Release("çizim ayarı değişti");
+        }
+    }
+    private volatile bool writesBeside;
+
+    /// <summary>
+    /// Ekran kilidi (<see cref="ScreenLock"/>): otomatik ekran yazısının ve hazır alanların (#1391) kararlı ekranı kilitlenir;
+    /// küçük değişiklikte kutu taşınmaz, eklenmez, kalkmaz. Altyazı, görev kutusu, kenar bildirimi ve telefon kilidin dışında.
+    /// Mac/iPhone ve Android aynı.
+    /// </summary>
+    public bool LocksScreen
+    {
+        get => locksScreen;
+        set
+        {
+            locksScreen = value;
+            if (!value) screenLock.Release("kilit kapatıldı");
+        }
+    }
+    private volatile bool locksScreen = true;
+    private readonly ScreenLock screenLock = new();
+    internal ScreenLock ScreenLock => screenLock;
+    /// <summary>Alanların bu turda (ya da iz değişmediyse en son) okunan ekran yazısı blokları (<see cref="ScreenLock.Observe"/>).</summary>
+    private readonly Dictionary<string, List<ScreenLock.Block>> observedBlocks = [];
+    /// <summary>Alanın gürültü/sahne yazısı sayılıp çizilmeyen okuması; aynı okuma kilidin bloklarına girmez.</summary>
+    private readonly Dictionary<string, string> rejectedKeys = [];
+    /// <summary>Denemeler: iz değişmese de her turda okunur (art arda okumaların oynatılması).</summary>
+    internal bool RereadsEveryPass { get; set; }
     public bool EnglishPhoneMessages { get; set; }
     /// <summary>"GTA 6 Telefon Mesajları: Yanda Panel / Balonların Üstünde" ve panelin yazı boyu; her gönderide okunur (Mac ile aynı).</summary>
     public Func<PhonePanelOptions> PhonePanel { get; set; } = () => new PhonePanelOptions();
@@ -294,10 +341,19 @@ public sealed partial class RegionWatcher
         drops = new DropLog(now);
         implausibleLog = new ReadPlausibility.Log(now);
         phoneTrace = new DropLog(now);
+        screenLock.Log = line => Log?.Invoke(line);
     }
 
     /// <summary>Son <see cref="Offer"/>'da telefon paneli var mıydı (açılışında <see cref="ClearScreenText"/>).</summary>
     private bool phoneOffered;
+
+    /// <summary>
+    /// Açık telefonun kutusu (kareye oranla): bu alanda başka yolların okuduğu satırlar atılır (<see cref="PhoneShield"/>,
+    /// #1443). Telefon kapalıyken null.
+    /// </summary>
+    private volatile CropRegion? phoneShield;
+    /// <summary>Telefonun bu açılışında satırları bastırıldığı günlüğe yazılan alanlar.</summary>
+    private readonly HashSet<string> shieldLogged = [];
 
     /// <summary>Tur aralığının çarpanı (<see cref="ReadPressure.Slowdown"/>); verilmezse 1.</summary>
     public Func<int>? Slowdown { get; set; }
@@ -307,6 +363,8 @@ public sealed partial class RegionWatcher
     {
         // Telefon paneli yeni açıldı: telefonun ekranına çizilmiş otomatik ekran yazısı kutuları beklemeden kalkar.
         var phoneOpen = areas.Any(area => area.PanelLifetime.HasValue);
+        if (phoneOpen != phoneOffered) lock (shieldLogged) shieldLogged.Clear();
+        phoneShield = areas.FirstOrDefault(area => area.PanelLifetime.HasValue)?.PhonePose?.Bounds;
         if (phoneOpen && !phoneOffered) ClearScreenText();
         phoneOffered = phoneOpen;
         var time = now();
@@ -319,7 +377,7 @@ public sealed partial class RegionWatcher
                 latest = (frame, areas);
                 return;
             }
-            if (areas.Count == 0 && !AnyShown()) return;
+            if (areas.Count == 0 && !AnyShown() && !(locksScreen && screenLock.Holds)) return;
             var hasPhone = areas.Any(area => area.PanelLifetime.HasValue);
             var hasRegular = !hasPhone || areas.Any(area => !area.PanelLifetime.HasValue);
             // Altyazı okuması yavaşladıysa ek alanlar seyrek okunur: altyazı her zaman önce (ReadPressure).
@@ -472,7 +530,7 @@ public sealed partial class RegionWatcher
             removed = [.. map.Where(pair => !ids.Contains(pair.Key) && pair.Value.Shown.Length > 0).Select(pair => pair.Key)];
             foreach (var id in map.Keys.Where(id => !ids.Contains(id)).ToList()) map.Remove(id);
         }
-        foreach (var id in removed) server.SendRegion(id, "", null);
+        foreach (var id in removed) Emit(id, "", null);
         foreach (var area in areas)
         {
             var current = Latest();
@@ -491,6 +549,80 @@ public sealed partial class RegionWatcher
                 await VisitAsync(area, current?.Frame ?? frame, map, started, confirmOnly).ConfigureAwait(false);
             server.RegionsAlive();
             if (Volatile.Read(ref session) != started) return;
+        }
+        if (!regularDue || !locksScreen || Volatile.Read(ref session) != started) return;
+        // Ekran kilidi turun bütün ekran yazısına bakar (ScreenLock): kilitlenir, açılır ya da bekleyen yazı güncellenir.
+        // Hazır alan da kilide girer; iki yolun aynı yerde okuduğu satır öncelikli yolunki sayılır (#1391).
+        List<ScreenLock.Block> blocks;
+        var covered = areas.Where(area => screenLock.CoversArea(area.Id)).ToList();
+        List<WatchedArea> filled;
+        lock (observedBlocks)
+        {
+            foreach (var id in observedBlocks.Keys.Where(id => !ids.Contains(id)).ToList()) observedBlocks.Remove(id);
+            foreach (var id in rejectedKeys.Keys.Where(id => !ids.Contains(id)).ToList()) rejectedKeys.Remove(id);
+            blocks = screenLock.Merge([.. covered.Select(area =>
+                (area.Id, (IReadOnlyList<ScreenLock.Block>)(observedBlocks.GetValueOrDefault(area.Id) ?? [])))]);
+            filled = [.. covered.Where(area => observedBlocks.GetValueOrDefault(area.Id) is { Count: > 0 })];
+        }
+        // Dedektörün bir an önermediği alanın kilitli kutuları hemen ekran değişikliği sayılmaz (ScreenLock.UnreadMs). Boş
+        // okunan alan da (menü durumu kapanınca menü dışı okunan liste) bir an okunmamış sayılır.
+        List<ScreenLock.Block>? read = screenLock.Routes
+            ? [.. filled.Select(area => new ScreenLock.Block("",
+                new TextBox(area.Region.Left, area.Region.Top, area.Region.Right, area.Region.Bottom), ScreenLock.Rank(area.Id)))]
+            : null;
+        Deliver(screenLock.Observe(blocks, now(), read));
+    }
+
+    /// <summary>Ekran yazısı alanının gönderisi ekran kilidinden geçer (<see cref="ScreenLock.Offer"/>); diğer alanlar doğrudan gider.</summary>
+    private void Emit(string id, string text, TextBox? box, double? lineHeight = null) =>
+        Emit(id, text, box, lineHeight, null, null, plain: true);
+
+    private void Emit(string id, string text, TextBox? box, double? lineHeight, IReadOnlyList<IconPlacement>? icons,
+                      IReadOnlyList<ScreenTranslation.Item>? blocks, bool plain = false)
+    {
+        if (!locksScreen || !screenLock.CoversArea(id))
+        {
+            if (plain) server.SendRegion(id, text, box, lineHeight);
+            else server.SendRegion(id, text, box, lineHeight, icons, blocks);
+            // Görev kutusu kilidin dışında ama öncelikli yol: onunla çakışan ekran yazısı çizilmez (#1391).
+            if (locksScreen && ScreenLock.Blocks(id))
+                Deliver(screenLock.Blocker(id, text.Length == 0 ? null : new ScreenLock.Payload(text, box, lineHeight, icons, blocks)));
+            return;
+        }
+        var payload = text.Length == 0 ? null : new ScreenLock.Payload(text, box, lineHeight, icons, blocks);
+        Deliver(screenLock.Offer(id, payload));
+    }
+
+    private void Deliver(List<ScreenLock.Send> sends)
+    {
+        foreach (var send in sends)
+        {
+            if (send.Payload is { } p) server.SendRegion(send.Id, p.Text, p.Box, p.LineHeight, p.Icons, p.Blocks);
+            else server.SendRegion(send.Id, "", null);
+            // Kilit kutuyu izleyicinin bilmeden kaldırdı: alan unutulur, yazı geri gelince yeniden çizilir.
+            if (send.Forget)
+            {
+                var map = states;
+                lock (map) map.Remove(send.Id);
+            }
+        }
+    }
+
+    /// <summary>Bu okumanın ekran kilidine giren blokları: gürültü, boş ya da az önce çizilmeyip atılan okuma girmez.</summary>
+    private void NoteObserved(Candidate candidate, WatchedArea area)
+    {
+        if (!locksScreen || !screenLock.CoversArea(area.Id)) return;
+        var labelLike = area.Menu || IsUiLabel(candidate);
+        lock (observedBlocks)
+        {
+            if (candidate.Key.Length == 0 || rejectedKeys.GetValueOrDefault(area.Id) == candidate.Key
+                || ScreenTextNoise.IsNoise(string.Join(' ', candidate.Paragraphs), labelLike))
+            {
+                observedBlocks[area.Id] = [];
+                return;
+            }
+            observedBlocks[area.Id] = [.. BlockTexts(candidate).Select(b => new ScreenLock.Block(ScreenLock.Key(b.Text), b.Box))
+                .Where(b => b.Key.Length > 0)];
         }
     }
 
@@ -561,6 +693,7 @@ public sealed partial class RegionWatcher
             state.LastFullCheck = time;
             changed = !last.Pixels.AsSpan().SequenceEqual(crop.Pixels);
         }
+        if (RereadsEveryPass) changed = true;
         if (!changed)
         {
             // İz bir tur değişmedi: okunan yazı kararlıdır.
@@ -583,6 +716,12 @@ public sealed partial class RegionWatcher
             state.Candidate = null;
             (state.Held, state.Holds) = (null, 0);
             if (++state.PanelMisses < PanelMissTurns && state.Shown.Length > 0) return;
+            // Kilit de bu alanın yazısını gitmiş sayar (#1391: hazır alan kilitte).
+            if (locksScreen && screenLock.CoversArea(area.Id))
+            {
+                lock (observedBlocks) observedBlocks[area.Id] = [];
+                Deliver(screenLock.Withdraw(area.Id));
+            }
             state.LastRead = null;
             if (state.Shown.Length > 0)
             {
@@ -593,7 +732,7 @@ public sealed partial class RegionWatcher
                 state.RenderedLineHeight = null;
                 state.RenderedLayout = null;
                 state.RenderedBlocks = null;
-                server.SendRegion(area.Id, "", null);
+                Emit(area.Id, "", null);
                 Log?.Invoke($"ek alan {area.Name}: arayüz kutusu yok, kaldırıldı");
             }
             return;
@@ -601,6 +740,7 @@ public sealed partial class RegionWatcher
         state.PanelMisses = 0;
         var candidate = ReadCandidate(frame, crop, signature, area, state, started);
         if (candidate is null) return;
+        if (!(candidate.Key.Length == 0 && candidate.Unsure.Count > 0)) NoteObserved(candidate, area);
         if (!candidate.Unsure.SequenceEqual(state.UnsureLogged))
         {
             state.UnsureLogged = candidate.Unsure;
@@ -681,7 +821,7 @@ public sealed partial class RegionWatcher
                 }
                 if (kept.Count == 0)
                 {
-                    server.SendRegion(area.Id, "", null);
+                    Emit(area.Id, "", null);
                     state.ShownText = "";
                     state.RenderedText = null;
                     state.RenderedBlocks = null;
@@ -753,6 +893,9 @@ public sealed partial class RegionWatcher
     /// </summary>
     private void ClearIfUnsteady(Candidate candidate, WatchedArea area, State state, byte[]? before, byte[] signature)
     {
+        // Görev kutusunun ömrü görev satırınındır (MissionLine.HoldMs histerezisi): satır ekrandan kalkınca alan listeden çıkar
+        // ve kutu o turda kalkar. Alanın boş ya da kararsız okuması kutuyu kaldırmaz (Mac/iPhone ve Android aynı).
+        if (area.Id == MissionLine.AreaId) return;
         if (PartlyVisible(candidate.Text, state.ShownText))
         {
             (state.Unsteady, state.UnsteadySince) = (0, null);
@@ -770,7 +913,7 @@ public sealed partial class RegionWatcher
                    && turns > patience;
         if (!gone && !UnsteadyLong(turns, time - since, patience)) return;
         var shownText = state.ShownText;
-        server.SendRegion(area.Id, "", null);
+        Emit(area.Id, "", null);
         state.Shown = state.ShownText = "";
         state.ShownIcons = 0;
         state.RenderedKey = state.RenderedText = null;
@@ -913,6 +1056,15 @@ public sealed partial class RegionWatcher
         state.LastReadCrop = crop;
         state.LastFullCheck = now();
         state.Lines = [.. reading.Lines.Where(line => line.Box.HasValue).Take(32).Select(line => line.Box!.Value)];
+        // Telefon açıkken telefonun alanındaki satırlar telefon okuyucusunundur; bu yol onları okumaz (PhoneShield, #1443).
+        var shielded = area.PanelLifetime.HasValue ? (Kept: reading, Dropped: 0) : PhoneShield.Filter(reading, area.Region, phoneShield);
+        if (shielded.Dropped > 0)
+        {
+            bool first;
+            lock (shieldLogged) first = shieldLogged.Add(area.Id);
+            if (first) Log?.Invoke($"telefon açık: {area.Name} yolunun telefonun alanındaki {shielded.Dropped} satırı bastırıldı, telefon önde");
+        }
+        reading = shielded.Kept;
         // Altyazı alanındaki ya da altyazı hattının okuduğu satırlar ekran yazısı değildir; altyazı iki yerde çizilmesin
         // (bkz. SubtitleEcho). Menüde ve görev satırının kendi alanında yalnız metin eşleşmesi uygulanır.
         if (SubtitleEcho is { } echo)
@@ -927,7 +1079,7 @@ public sealed partial class RegionWatcher
         // üstünü örtüyor, yazı boyu her okumada alanın kutusuna göre değişiyordu. Mac ve Android aynı.
         var paintBegun = System.Diagnostics.Stopwatch.GetTimestamp();
         var made = MakeCandidate(reading, area.Region, image, SplitsMenuRows(Game?.Invoke()), auto: area.Auto, menu: area.Menu,
-                                 styled: true, kind: ScreenTextKinds.Of(area), screen: frame);
+                                 styled: true, kind: ScreenTextKinds.Of(area), screen: frame, beside: WritesBeside);
         if (made.Blocks is { } blocks)
         {
             IReadOnlyList<Block> steady;
@@ -1011,7 +1163,7 @@ public sealed partial class RegionWatcher
     /// alandır; #1339).</param>
     internal static Candidate MakeCandidate(Reading reading, CropRegion region, Frame? frame = null, bool menuRows = false, bool phone = false,
                                             bool auto = false, bool menu = false, bool styled = false, ScreenTextKind? kind = null,
-                                            Frame? screen = null)
+                                            Frame? screen = null, bool beside = true)
     {
         styled = (auto || styled) && !phone;
         // Ekran yazısı (otomatik alan, oyunun hazır yardım/mesaj alanı): simge ve bozuk okuma süzgeçleri menü durumundan
@@ -1123,10 +1275,11 @@ public sealed partial class RegionWatcher
                                                   screen is null ? group.LineHeight : group.LineHeight * height, rows,
                                                   block.Style!.Background, block.Style.Foreground,
                                                   block.Look!.Upper, block.Look.Align, TextPainter.WordCount(joined),
-                                                  PaintKind(group, lines, cards, kind),
+                                                  InPlaceKind(PaintKind(group, lines, cards, kind), beside),
                                                   joined.Contains(ButtonIcons.Marker) || ButtonPrompts.IsPrompt(IconText.Plain(joined)));
                 }).ToList();
                 var paints = TextPainter.Paints(targets, measured)
+                    .Select(paint => beside ? paint : CoveredInPlace(paint))
                     .Select(paint => paint.Portrait is { } face ? paint with { PortraitImage = TextPainter.PortraitImage(face, measured) } : paint)
                     .ToList();
                 for (var k = 0; k < painted.Count && k < paints.Count; k++)
@@ -1563,6 +1716,20 @@ public sealed partial class RegionWatcher
     /// (menü, telefon, yardım köşesi, görev satırı), haritanın görev kartının parçası görev/hedef, kalanı okunan yazıdan
     /// (<see cref="ScreenTextKinds.Of(IReadOnlyList{string})"/>). Mac (RegionWatcher.paintKind) ve Android (paintKind) aynı.
     /// </summary>
+    /// <summary>
+    /// Yanına yazma kapalıyken (WritesBeside) çizim kipine verilen tür: arayüz yazısı (menü, görev/kart, yardım ve tuş
+    /// istemi) null olur, TextPainter onu yerinde örter; diğer yazı (oyun dünyasındaki tabela, sahne yazısı; #1300) türünü
+    /// korur. Mac/iPhone (inPlaceKind) ve Android aynı.
+    /// </summary>
+    internal static ScreenTextKind? InPlaceKind(ScreenTextKind kind, bool beside) =>
+        beside || kind == ScreenTextKind.Other ? kind : null;
+
+    /// <summary>
+    /// Yanına yazma kapalıyken ikiz kutu çizilmez: kutunun yazısı kendi dikdörtgenine, kutunun ölçülen zemin renginde örtülür.
+    /// Yanına yazılan sahne yazısı (#1300) olduğu gibi kalır. Mac/iPhone (coveredInPlace) ve Android aynı.
+    /// </summary>
+    internal static TextPaint CoveredInPlace(TextPaint paint) => paint.Mode != PaintMode.Twin ? paint : CoverOnly(paint);
+
     internal static ScreenTextKind PaintKind(ScreenTranslation.Group group, IReadOnlyList<TextLine> lines,
                                              IReadOnlyList<CouchSubs.Core.MissionCard.Card> cards, ScreenTextKind? area)
     {
@@ -1605,6 +1772,11 @@ public sealed partial class RegionWatcher
 
     private async Task CommitAsync(Candidate candidate, WatchedArea area, State state, int started)
     {
+        // Görev kutusu boş ya da gürültü okumayla kalkmaz (ClearIfUnsteady): görev satırı ekrandan kalkınca alan listeden
+        // çıkar (MissionLine.HoldMs). Mac/iPhone ve Android aynı.
+        if (area.Id == MissionLine.AreaId && state.Shown.Length > 0
+            && (candidate.Key.Length == 0 || ScreenTextNoise.IsNoise(string.Join(' ', candidate.Paragraphs), false)))
+            return;
         // Menü dışındaki otomatik alanın türü okunan yazıdan çıkar (yardım/eylem ya da diğer); kapalı tür gürültü gibi
         // çizilmez, dedektöre bildirilir.
         if (area.Auto && area.Menu && !candidate.MissionCard && ScreenTextKinds.IsHud(candidate.Paragraphs)
@@ -1620,7 +1792,13 @@ public sealed partial class RegionWatcher
         {
             // Kendiliğinden bulunan alanda yazı yok ya da gürültü (sayaç, harita, kısa etiket): çevrilmez, dedektöre
             // bildirilir; o görüntü değişmedikçe alan yeniden önerilmez.
-            if (state.Shown.Length > 0 || !string.IsNullOrEmpty(state.RenderedText)) server.SendRegion(area.Id, "", null);
+            if (state.Shown.Length > 0 || !string.IsNullOrEmpty(state.RenderedText)) Emit(area.Id, "", null);
+            if (locksScreen && screenLock.CoversArea(area.Id))
+                lock (observedBlocks)
+                {
+                    rejectedKeys[area.Id] = candidate.Key;
+                    observedBlocks[area.Id] = [];
+                }
             state.Shown = candidate.Key;
             state.ShownText = candidate.Text;
             state.RenderedKey = candidate.Key;
@@ -1635,6 +1813,10 @@ public sealed partial class RegionWatcher
             if (state.RenderedKey != candidate.Key || string.IsNullOrEmpty(state.RenderedText)) return;
             if (state.RenderedBox == candidate.Box && state.RenderedLineHeight == candidate.LineHeight
                 && SameLayout(state.RenderedLayout, candidate.Blocks)) return;
+            // Görev kutusu okuma kutusunun küçük oynamasıyla (satır yüksekliğinin çeyreğinden az) yer ve boy değiştirmez
+            // (MissionLine.Near; Mac/iPhone ve Android aynı).
+            if (area.Id == MissionLine.AreaId && state.RenderedBox is { } before && candidate.Box is { } now
+                && MissionLine.Near(before, now)) return;
             // Aynı yazı kaydı: çeviriler korunur, bloklar yeni yerlerine taşınır (anahtar aynıysa grup sayısı da aynıdır).
             var moved = state.RenderedBlocks is { } rendered && candidate.Blocks is { } current
                 ? rendered.Select(block => block.Group < 0 || block.Group >= current.Count ? block : (Group: block.Group, Item: block.Item with
@@ -1677,7 +1859,7 @@ public sealed partial class RegionWatcher
         state.ShownIcons = IconCount(candidate);
         if (candidate.Key.Length == 0)
         {
-            server.SendRegion(area.Id, "", null);
+            Emit(area.Id, "", null);
             state.RenderedKey = candidate.Key;
             state.RenderedText = "";
             state.RenderedBox = null;
@@ -1701,7 +1883,7 @@ public sealed partial class RegionWatcher
                 // Yeni komut doğrulandı; yavaş motor yanıtını beklerken eski Türkçe onun üstünde kalmasın.
                 if (waited && !string.IsNullOrEmpty(state.RenderedText) && Volatile.Read(ref session) == started)
                 {
-                    server.SendRegion(area.Id, "", null);
+                    Emit(area.Id, "", null);
                     state.RenderedText = null;
                     state.RenderedKey = null;
                     previous = ("", "", 0);
@@ -1847,7 +2029,7 @@ public sealed partial class RegionWatcher
                 state.SentPhoneOptions = options;
             }
             if (screen) Send(area, text, box, lineHeight, icons, blocks);
-            else server.SendRegion(area.Id, text, box, lineHeight, icons, blocks);
+            else Emit(area.Id, text, box, lineHeight, icons, blocks);
         }
     }
 
@@ -1860,17 +2042,17 @@ public sealed partial class RegionWatcher
     {
         if (blocks is null)
         {
-            server.SendRegion(area.Id, text, box, lineHeight, icons, null);
+            Emit(area.Id, text, box, lineHeight, icons, null);
             return;
         }
         var shown = Drawable(blocks);
         if (shown.Count < blocks.Count) Log?.Invoke($"ek alan {area.Name}: {blocks.Count - shown.Count} boş kutu çizilmedi");
         if (shown.Count == 0)
         {
-            server.SendRegion(area.Id, "", null);
+            Emit(area.Id, "", null);
             return;
         }
-        server.SendRegion(area.Id, text, box, lineHeight, icons, shown);
+        Emit(area.Id, text, box, lineHeight, icons, shown);
     }
 
     /// <summary>
@@ -2360,6 +2542,13 @@ public sealed partial class RegionWatcher
             autoSeen.Clear();
         }
         lock (rowPaints) rowPaints.Clear();
+        lock (observedBlocks)
+        {
+            observedBlocks.Clear();
+            rejectedKeys.Clear();
+        }
+        if (screenLock.Holds) anyShown = true;
+        screenLock.Reset();
         if (anyShown) server.ClearRegions();
     }
 }

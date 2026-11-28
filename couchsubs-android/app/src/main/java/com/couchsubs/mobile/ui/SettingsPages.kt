@@ -8,6 +8,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +58,7 @@ import com.couchsubs.mobile.R
 import com.couchsubs.mobile.Services
 import com.couchsubs.mobile.account.Backend
 import com.couchsubs.mobile.core.NameColorMode
+import com.couchsubs.mobile.core.OverlayCover
 import com.couchsubs.mobile.core.SpeakerColors
 import com.couchsubs.mobile.core.SubtitleBackgroundShape
 import com.couchsubs.mobile.core.SubtitlePalette
@@ -105,7 +107,7 @@ fun SettingsPage(
         when (section) {
             SettingsSection.BASICS -> BasicsPage { onOpen(SettingsSection.APPEARANCE) }
             SettingsSection.APPEARANCE -> AppearancePage()
-            SettingsSection.ADVANCED -> AdvancedPage()
+            SettingsSection.ADVANCED -> AdvancedPage { onOpen(SettingsSection.AREA) }
             SettingsSection.AREA -> AreaPage()
             SettingsSection.PACKS -> PacksPage(onPacks)
             SettingsSection.DUBBING -> DubbingTile()
@@ -210,7 +212,7 @@ private fun SubtitlePreview(lines: Int, version: Int = 0) {
     val speakerColors = remember(version) { settings.speakerColors }
     val display = SubtitlePalette.display(style.fontSize)
     val text = color(SubtitlePalette.textHex(style)) ?: Color.White
-    val background = (color(style.backgroundColor) ?: Color.Black).copy(alpha = style.background / 100f)
+    val plate = color(style.backgroundColor) ?: Color.Black
     // Perde önizlemesi: sıcak oyun sahnesi, 16:9, 20 köşe, ekran çerçevesi (tasarim.json screenFrame).
     val shape = RoundedCornerShape(Tokens.Radius.preview)
     Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(shape).border(4.dp, Tokens.Color.screenFrame, shape)) {
@@ -219,7 +221,12 @@ private fun SubtitlePreview(lines: Int, version: Int = 0) {
         Modifier.fillMaxSize().padding(Tokens.Space.gap),
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.hair, Alignment.Bottom), horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        sampleLines.take(lines).forEachIndexed { index, (who, line) ->
+        val shown = sampleLines.take(lines)
+        shown.forEachIndexed { index, (who, line) ->
+            // Zemin TV'deki gibi (OverlayCover.boxOpacity; Mac ve iPhone önizlemesi aynı): "Örtsün"de en alttaki (en yeni)
+            // satır her koyulukta tam opak, önceki satırlar koyuluğun %83'ü. Eskiden hepsi koyulukla çiziliyordu.
+            val background = plate.copy(alpha = OverlayCover.boxOpacity(style.background, style.placement == SubtitlePlacement.COVER,
+                current = index == shown.size - 1).toFloat())
             val name = when {
                 !speakerColors || style.nameColorMode == NameColorMode.TEXT -> text
                 style.nameColorMode == NameColorMode.SINGLE -> color(style.nameHex ?: SubtitlePalette.names[0].hex) ?: text
@@ -323,7 +330,10 @@ private fun AppearancePage() {
                 test()
             }
         }
-        SettingUnit(stringResource(R.string.set_darkness)) {
+        // "Örtsün"de en yeni satır her koyulukta tam opak; ayar bunu söylemeyince "koyuluk ayarlanamıyor" sanılıyordu
+        // (X ve Google Play, beta.107). Mac ve iPhone aynı not.
+        val darknessNote = if (OverlayCover.darknessFixedByCover(style.placement, style.background)) stringResource(R.string.set_darkness_cover_note) else null
+        SettingUnit(stringResource(R.string.set_darkness), darknessNote) {
             val level = SubtitlePalette.darknessLevel(style.background)
             Segmented(listOf(stringResource(R.string.set_look_light), stringResource(R.string.set_darkness_medium), stringResource(R.string.set_look_dark)),
                 level?.let { SubtitlePalette.darkness.indexOf(it) } ?: -1) { index ->
@@ -395,7 +405,7 @@ private fun CharacterColors(chosen: Map<String, String>, pick: (String, String) 
 // MARK: Gelişmiş
 
 @Composable
-private fun AdvancedPage() {
+private fun AdvancedPage(onArea: () -> Unit) {
     val settings = Services.settings
     EngineTile(settings)
     var autoScreenText by remember { mutableStateOf(settings.autoScreenText) }
@@ -403,6 +413,7 @@ private fun AdvancedPage() {
     var kindHelp by remember { mutableStateOf(settings.screenTextHelp) }
     var kindMenus by remember { mutableStateOf(settings.screenTextMenus) }
     var kindOther by remember { mutableStateOf(settings.screenTextOther) }
+    var kindBeside by remember { mutableStateOf(settings.screenTextBeside) }
     var gamePhone by remember { mutableStateOf(settings.readsGamePhone) }
     var setTextApart by remember { mutableStateOf(settings.setTextApart) }
     var fastReading by remember { mutableStateOf(settings.fastSubtitleDetection) }
@@ -414,6 +425,14 @@ private fun AdvancedPage() {
         SwitchRow(stringResource(R.string.set_auto_screen), stringResource(R.string.set_auto_screen_note), autoScreenText) {
             autoScreenText = it; settings.autoScreenText = it
         }
+        // Altyazı alanı Tam ekranken otomatik ekran yazısı çalışmaz (TranslationService.offerScreenText); seçenekler tepki
+        // vermiyor sanılıyordu (#1385). Nota dokununca Altyazı Alanı açılır (Mac, iPhone, Windows aynı).
+        if (settings.areaPreset == com.couchsubs.mobile.core.AreaPreset.FULL) {
+            Text(
+                stringResource(R.string.set_auto_screen_full_note), style = Tokens.Type.caption, color = Tokens.Color.secondary,
+                modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onArea),
+            )
+        }
         // Türler yalnız ayar açıkken görünür; dört platformda aynı ad ve sıra (bkz. ScreenTextKind). Telefon türü ayrı satır
         // değil: tek "GTA 6 Telefonunu Çevir" anahtarı onu da yazar (AppSettings.setGamePhone).
         if (autoScreenText) Column(Modifier.padding(start = 16.dp)) {
@@ -421,6 +440,7 @@ private fun AdvancedPage() {
             SwitchRow(stringResource(R.string.settings_screen_text_mission), checked = kindMission) { kindMission = it; settings.screenTextMission = it }
             SwitchRow(stringResource(R.string.settings_screen_text_help), checked = kindHelp) { kindHelp = it; settings.screenTextHelp = it }
             SwitchRow(stringResource(R.string.settings_screen_text_menus), checked = kindMenus) { kindMenus = it; settings.screenTextMenus = it }
+            SwitchRow(stringResource(R.string.settings_screen_text_beside), checked = kindBeside) { kindBeside = it; settings.screenTextBeside = it }
             SwitchRow(stringResource(R.string.settings_screen_text_other), checked = kindOther) { kindOther = it; settings.screenTextOther = it }
             Text(stringResource(R.string.settings_screen_text_manual), style = Tokens.Type.caption, color = Tokens.Color.secondary)
         }
@@ -433,10 +453,10 @@ private fun AdvancedPage() {
         // Varsayılana Dön: bu karttaki ayarlar (Mac, Windows, iPhone ile aynı küme).
         SecondaryButton(stringResource(R.string.set_restore)) {
             autoScreenText = false; gamePhone = true; setTextApart = true
-            kindMission = true; kindHelp = true; kindMenus = false; kindOther = false
+            kindMission = true; kindHelp = true; kindMenus = false; kindOther = false; kindBeside = false
             settings.autoScreenText = false; settings.setGamePhone(true); settings.setTextApart = true
             settings.screenTextMission = true; settings.screenTextHelp = true
-            settings.screenTextMenus = false; settings.screenTextOther = false
+            settings.screenTextMenus = false; settings.screenTextOther = false; settings.screenTextBeside = false
             TranslationService.setTextApart(true)
         }
     }
@@ -467,6 +487,8 @@ private fun EngineTile(settings: AppSettings) {
     var keyNotStored by remember(engine) { mutableStateOf(false) }
     // Reddedilen DeepL anahtarının nedeni (geçersiz karakter, HTTP kodu, ağ yok); Mac ve iPhone ile aynı metinler.
     var deepLRejection by remember(engine) { mutableStateOf<KeyCheck.DeepLUsage?>(null) }
+    // Reddedilen yapay zekâ anahtarının nedeni (anahtar geçersiz ya da hizmete ulaşılamadı); Mac, Windows ve iPhone ile aynı metinler.
+    var aiRejection by remember(engine) { mutableStateOf<OnlineKeyState?>(null) }
     var paidTier by remember { mutableStateOf(settings.geminiPaidTier) }
     val scope = rememberCoroutineScope()
     val segment = when (engine) {
@@ -522,16 +544,17 @@ private fun EngineTile(settings: AppSettings) {
                 // Mac ve Windows'taki kullanım satırı (#625): kayıtlı DeepL anahtarının bu ayki karakter kullanımı.
                 if (engine == EngineChoice.DEEPL) DeepLUsageNote(settings)
             } else {
-                Field(key, { key = it; keyRejected = false; keyNotStored = false; deepLRejection = null }, stringResource(R.string.settings_key), secret = true)
+                Field(key, { key = it; keyRejected = false; keyNotStored = false; deepLRejection = null; aiRejection = null }, stringResource(R.string.settings_key), secret = true)
                 SecondaryButton(stringResource(if (checking) R.string.settings_key_checking else R.string.settings_key_save),
                     enabled = !checking && key.isNotBlank()) {
                     val choice = engine
-                    // DeepL anahtarındaki görünmez karakterler (araya giren boşluk, bölünmez boşluk…) her yerden silinir.
-                    val typed = if (choice == EngineChoice.DEEPL) DeepLKey.clean(key) else key.trim()
+                    // Anahtardaki görünmez karakterler (araya giren boşluk, satır sonu, bölünmez boşluk…) her yerden silinir.
+                    val typed = DeepLKey.clean(key)
                     checking = true
                     keyRejected = false
                     keyNotStored = false
                     deepLRejection = null
+                    aiRejection = null
                     scope.launch {
                         val logName = choice.aiProvider?.id ?: "deepl"
                         Backend.breadcrumb("API anahtarı testi başladı: $logName")
@@ -545,7 +568,10 @@ private fun EngineTile(settings: AppSettings) {
                             }
                         }
                         if (state != OnlineKeyState.VALID) Backend.breadcrumb("API anahtarı testi sonucu: $logName ${deepL?.logDescription ?: state}")
-                        if (!KeyCheck.accepted(state)) deepLRejection = deepL
+                        if (!KeyCheck.accepted(state)) {
+                            deepLRejection = deepL
+                            if (choice.aiProvider != null) aiRejection = state
+                        }
                         // Hizmet kabul etse de Keystore'a yazılamayan anahtar kayıtlı sayılmaz (Mac ile aynı).
                         val stored = KeyCheck.accepted(state) && withContext(Dispatchers.IO) { settings.storeApiKey(choice, typed) }
                         if (KeyCheck.accepted(state) && !stored) Backend.breadcrumb("API anahtarı gizli depoya kaydedilemedi: $logName")
@@ -562,7 +588,9 @@ private fun EngineTile(settings: AppSettings) {
                 }
                 AnimatedNote(when {
                     keyNotStored -> stringResource(R.string.settings_key_not_stored)
-                    keyRejected -> deepLRejection?.let { deepLUsageText(it) } ?: stringResource(R.string.settings_key_rejected)
+                    keyRejected -> deepLRejection?.let { deepLUsageText(it) }
+                        ?: aiRejection?.let(::onlineIssueReason)?.let { stringResource(it, engineName(context)) }
+                        ?: stringResource(R.string.settings_key_rejected)
                     else -> null
                 })
             }

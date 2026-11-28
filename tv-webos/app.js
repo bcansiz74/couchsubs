@@ -6,7 +6,7 @@
   'use strict';
 
   // TV uygulamasının sürümü: appinfo.json, tv-tizen/config.xml ve tv-android/app/build.gradle ile aynı tutulur.
-  var APP_VERSION = '0.9.122';
+  var APP_VERSION = '0.9.128';
   var t = window.t;
   var config = window.COUCHSUBS_CONFIG || {};
   var platform = window.COUCHSUBS_PLATFORM;
@@ -113,6 +113,19 @@
   // Bağlantı bir an koptuğunda yazı silinmez; ancak bu süre içinde geri gelmezse silinir.
   var DROP_HIDE_MS = 6000;
   var dropTimer = null;
+  // Akışın açıldığı an (onopen): kopma satırında bağlantının ne kadar açık kaldığı (noteLinkDrop).
+  var linkOpenedAt = 0;
+
+  // TV'nin bağlantıyı kopmuş sayıp yeniden kurduğu her yer nedeniyle bilgisayarın/telefonun günlüğüne gider (tvLog,
+  // kopukken bekler, bağlanınca gönderilir): "link drop (no ping; open 183s, quiet 47s)". Beta-106/107'de "bağlantı
+  // birkaç dakikada bir kopuyor, TV bağlı görünüyor ama çeviri gelmiyor" bildirimlerinde kopmanın TV tarafındaki nedeni
+  // (ping kesildi, alındı ulaşmadı, akış hatası, bilgisayar akışı tanımadı) günlükte yoktu. Aynı tür 15 sn'de bir yazılır.
+  function noteLinkDrop(reason) {
+    var now = Date.now();
+    tvLog('link drop (' + reason + '; open ' + (linkOpenedAt ? Math.round((now - linkOpenedAt) / 1000) + 's' : '-') +
+      ', quiet ' + (lastActivity ? Math.round((now - lastActivity) / 1000) + 's' : '-') + ')');
+    linkOpenedAt = 0;
+  }
 
   // Panelde görünen tanı bilgisi: "yazı TV'ye gelmiyor" bildirimlerinde sebebi buradan okuruz.
   // regions/big: gelen ek alan ve "ekranı çevir" olayları ile çizilmeyen aşırı büyük kutular; speechWeb/speechElement:
@@ -2498,7 +2511,9 @@
     var now = Date.now();
     // Göndericinin yenilemesi (keep): aynı alan yeniden çizilmez, katmanların sırası değişmez; yalnız ömrü uzar.
     var raw = JSON.stringify([data.text, data.box, data.line || 0, data.icons || null, data.blocks || null]);
-    if (data.keep === true && el && el.couchsubsRaw === raw) {
+    // Ekran kilidi (0.9.125): bilgisayar kilitli ekranın aynı bloklarını yeniden gönderse de kutular yeniden dizilmez;
+    // önceden bloklu alanın her olayı bütün kutuları kaldırıp yeniden kuruyordu (aynı içerikte de kısa bir kırpışma).
+    if (el && el.couchsubsRaw === raw && (data.keep === true || (kind === 'region-blocks' && el.className === kind))) {
       el.couchsubsSeen = now;
       return;
     }
@@ -2510,6 +2525,10 @@
       el.couchsubsSeen = now;
       return;
     }
+    // Alan yerinde güncellenince katman sırası korunur (resolveLayers): yalnız yeni gelen alan eskisinin önüne geçer.
+    // Önceden her güncelleme sırayı yeniliyordu; aynı yeri çizen iki alan (görev kartı, ekran yazısı, hazır alan) her
+    // okumada birbirinin yerine geçip gidip geliyordu (beta.106).
+    var stamp = el && el.couchsubsStamp ? el.couchsubsStamp : 0;
     // Bloklar her olayda baştan dizilir; tek kutudan bloklara (ya da tersine) geçen alanın eski kutusu kalkar.
     if (el && (el.className !== kind || (kind === 'region-blocks' && !phoneBlocks))) {
       hideRegion(id);
@@ -2524,8 +2543,8 @@
     $('regions').className = '';
     el.couchsubsRaw = raw;
     el.couchsubsSeen = now;
-    // En son gelen alan, kendisiyle aynı yeri çizen eski alanın önüne geçer (resolveLayers).
-    el.couchsubsStamp = ++regionStamp;
+    // En son gelen alan, kendisiyle aynı yeri çizen eski alanın önüne geçer (resolveLayers); güncellenen alan yerini korur.
+    el.couchsubsStamp = stamp || ++regionStamp;
     el.couchsubsBox = box;
     if (kind === 'region-blocks') {
       el.couchsubsPayload = payload;
@@ -3066,7 +3085,8 @@
   // Çevirinin kendi zemini. "Örtsün"de (örtü çizilemeyen, yeri gelmeyen satırda da) zemin hep tam opaktır: oyundaki
   // altyazıyı kapatmak bu yerleşimin işi. Eskiden örtü ve bu zemin "Zemin koyuluğu"nu izliyordu (#225); varsayılan %72'de
   // ve kaydırıcı düşükken İngilizce satır Türkçenin altından görünüyor, test yazısı zeminsiz kalıyordu (X, MertTurna19, TV).
-  // Saydam zemin isteyen "Üstünde"/"Altında"/"Sabit"i seçer; orada koyuluk aynen geçerlidir.
+  // Saydam zemin isteyen "Üstünde"/"Altında"/"Sabit"i seçer; orada koyuluk aynen geçerlidir. "Zeminsiz" (koyuluk 0) her
+  // yerleşimde zeminsizdir (coverBackground 'transparent').
   function ownBackground() {
     return placement === 'cover' && !SUBTITLE_BAND ? coverBackground || 'rgb(0, 0, 0)' : textBackground;
   }
@@ -3156,7 +3176,8 @@
     if (typeof style.background === 'number') {
       var alpha = Math.max(0, Math.min(100, style.background)) / 100;
       // Zemin saydamsa yazıya sert kontur eklenir (style.css, body.thin-bg).
-      setBodyClass('thin-bg', alpha < 0.5 && placement !== 'cover');
+      // "Zeminsiz" (koyuluk 0) "Örtsün"de de zeminsizdir; o zaman yazıya kontur eklenir.
+      setBodyClass('thin-bg', alpha < 0.5 && (placement !== 'cover' || alpha === 0));
       // Yeni arayüz zemin rengini gönderir (style.backgroundColor, "#RRGGBB"); göndermeyen bilgisayarda siyah.
       // Siyah seçeneği saf siyah çizilir (tvBackgroundRgb).
       var rgb = tvBackgroundRgb(hexRgb(style.backgroundColor) || [0, 0, 0]);
@@ -3166,7 +3187,8 @@
       solidBackground = style.background >= 100;
       setBodyClass('solid-bg', solidBackground);
       textBackground = solidBackground ? 'rgb(' + base + ')' : 'rgba(' + base + ', ' + alpha + ')';
-      coverBackground = 'rgb(' + base + ')';
+      // "Zeminsiz" seçildiyse örtü de çizilmez (beta.105, #1378: zeminsiz seçim tam opak kutuya dönüyordu, X).
+      coverBackground = alpha > 0 ? 'rgb(' + base + ')' : 'transparent';
       var previousBackground = solidBackground ? textBackground : 'rgba(' + base + ', ' + (alpha * 0.83).toFixed(2) + ')';
       $('subtitle-text').style.background = ownBackground();
       $('subtitle-prev-text').style.background = previousBackground;
@@ -3433,6 +3455,7 @@
     eventSource.onopen = function () {
       if (source !== eventSource) return;
       lastActivity = Date.now();
+      linkOpenedAt = lastActivity;
       failures = 0;
       clearTimeout(pairingTimer);
       cancelScan();
@@ -3445,6 +3468,7 @@
     };
     eventSource.onerror = function () {
       if (source !== eventSource) return;
+      if (linkOpenedAt) noteLinkDrop('stream error rs' + source.readyState);
       var failedGeneration = connectionGeneration;
       clearTimeout(pairingTimer);
       pairingTimer = setTimeout(function () { if (failedGeneration === connectionGeneration) connect(address); }, 5000);
@@ -3526,6 +3550,7 @@
     var closed = eventSource.readyState === 2;
     var silent = pingSeen && Date.now() - lastActivity > SILENCE_LIMIT_MS;
     if (closed || silent) {
+      noteLinkDrop(closed ? 'stream closed' : 'no ping');
       diag.drops++;
       renderDiag();
       pingSeen = false;
@@ -3564,6 +3589,7 @@
       if (ackMisses < ACK_MISS_LIMIT) return;
       ackMisses = 0;
       linkId = null;
+      noteLinkDrop('ack failed ' + ACK_MISS_LIMIT + 'x');
       diag.drops++;
       renderDiag();
       connect(server);
@@ -3575,6 +3601,7 @@
         if (!current()) return;
         ackMisses = 0;
         linkId = null;
+        noteLinkDrop('ack 404, sender dropped link');
         diag.drops++;
         renderDiag();
         connect(server);
@@ -4210,6 +4237,7 @@
   function dropWhileHidden() {
     if (!platform.closeWhenHidden || leaving || pausedByHidden || !eventSource) return;
     pausedByHidden = true;
+    noteLinkDrop('app hidden');
     eventSource.close();
     eventSource = null;
     clearTimeout(dropTimer);
@@ -4247,6 +4275,7 @@
     }
     diag.revived = (diag.revived || 0) + 1;
     renderDiag();
+    noteLinkDrop(open ? 'revive, no ping' : 'revive, stream not open');
     connect(server);
   }
 

@@ -84,6 +84,8 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
     /// bırakıp döner; kareyi resme çevirme ve okuma hattına verme ayrı bir sırada, yalnız en son kareyle yapılır.
     /// Eskiden çevirme ve `onFrame` alıcıda çalışıyordu; alıcı yavaşlayınca WebRTC'nin kare kuyruğu büyüyordu.
     private let frameBox = FrameMailbox<RTCVideoFrameBuffer>()
+    /// Yazılım çözücüsünün I420 karesinin parlaklık aralığı (aralık bildirilmez, karelerden ölçülür; #1385).
+    private let lumaRange = XboxLumaRange()
     private let frameQueue = DispatchQueue(label: "CouchSubs Xbox kare", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var pipeStats = XboxFramePipeStats()
     private var pipeTask: Task<Void, Never>?
@@ -284,6 +286,8 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
 
     private var lastError: String?
     private var lastKind: XboxErrorKind?
+    /// Son tanıda ses geliyordu, görüntü 0 bayttı (`XboxStreamStats.audioOnly`, #1432); ilk kare sınırının nedenine girer.
+    private var lastAudioOnly = false
 
     private func report(_ kind: XboxErrorKind, _ detail: String, retryDelayMs: Int?) {
         locked {
@@ -295,7 +299,9 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
         if retryDelayMs == nil { locked { gaveUp = true } }
         log("kopma (\(kind.rawValue)): \(detail)")
         log(XboxEndCause.line(kind, detail))
-        if kind == .noFirstFrame {
+        if kind == .noFirstFrame && XboxStop.isAudioOnly(detail) {
+            log(XboxStop.audioOnlyLine)
+        } else if kind == .noFirstFrame {
             log("Xbox görüntü göndermedi: bağlantı kuruldu ama tek kare gelmedi. Xbox'ta Ayarlar › Cihazlar ve bağlantılar › "
                 + "Uzak özellikler açık mı, Xbox kablolu mu? Tanı satırlarında video bayt 0 ise Xbox hiç görüntü kodlamıyor")
         }
@@ -323,6 +329,8 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
         pipeTask?.cancel()
         pipeTask = nil
         frameBox.clear()
+        lumaRange.reset()
+        XboxFrameFormat.update(nil)
         locked {
             acking = false
             pendingAcks = []
@@ -385,6 +393,7 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
             lastAckAtMs = 0
             pipeStats = XboxFramePipeStats()
         }
+        lumaRange.reset()
         Self.decoders.reset()
         startPipeLog()
         let config = RTCConfiguration()
@@ -468,7 +477,7 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
                 throw XboxError(.timeout, "Xbox ile görüntü bağlantısı \(Int(Self.connectSeconds)) sn içinde kurulamadı (ICE)")
             }
             if frames == 0 && connected > 0 && now - connected > Self.firstFrameSeconds {
-                throw XboxError(.noFirstFrame, "Xbox'tan \(Int(Self.firstFrameSeconds)) sn içinde görüntü gelmedi")
+                throw XboxError(.noFirstFrame, XboxFirstFrameWatch.noPictureReason(audioOnly: locked { lastAudioOnly }))
             }
             try checkPicture()
             try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -557,9 +566,8 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
 
     fileprivate func channelMessage(_ name: String, _ buffer: RTCDataBuffer) {
         if buffer.isBinary {
-            // input kanalından gelenler: 16 = ServerMetadata, 128 = titreşim (her an gelir, yazılmaz).
-            let type = buffer.data.first.map { Int($0) } ?? -1
-            if type != 128 { log("kanal \(name): ikili ileti, tür \(type), \(buffer.data.count) bayt") }
+            // input kanalından gelenler: 16 = ServerMetadata (baytlarıyla, #1416), 128 = titreşim (her an gelir, yazılmaz).
+            if let line = XboxChannels.describeInput(buffer.data) { log("kanal \(name): \(line)") }
             return
         }
         let text = String(decoding: buffer.data, as: UTF8.self)
@@ -663,6 +671,7 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
         let started = ProcessInfo.processInfo.systemUptime
         locked {
             watch = XboxFirstFrameWatch()
+            lastAudioOnly = false
             connectedAt = started
         }
         watchTask = Task.detached { [weak self] in
@@ -695,7 +704,12 @@ public final class XboxStreamSession: NSObject, @unchecked Sendable {
             guard let self else { return }
             let stats = report.statistics.values.filter { XboxStreamStats.types.contains($0.type) }
                 .map { XboxStat(type: $0.type, id: $0.id, members: $0.values) }
-            let (seen, codec) = self.locked { (self.watch?.frameSeen ?? true, self.negotiatedCodec) }
+            let audioOnly = XboxStreamStats.audioOnly(stats)
+            let (seen, codec) = self.locked { () -> (Bool, String?) in
+                let seen = self.watch?.frameSeen ?? true
+                if !seen { self.lastAudioOnly = audioOnly }
+                return (seen, self.negotiatedCodec)
+            }
             self.log(XboxStreamStats.describe(sinceConnectedMs: sinceMs, frameSeen: seen, keyframes: keyframes, stats: stats, picture: picture,
                                               negotiatedCodec: codec, decoder: Self.decoders.note))
         }
@@ -756,26 +770,37 @@ extension XboxStreamSession: RTCVideoRenderer {
             guard !stopped else { continue }
             autoreleasepool {
                 let started = DispatchTime.now().uptimeNanoseconds
-                if let image = Self.image(from: buffer) { onFrame?(image) }
+                if let image = Self.image(from: buffer, range: lumaRange) { onFrame?(image) }
                 let spent = DispatchTime.now().uptimeNanoseconds &- started
                 locked { pipeStats.processed(nanos: spent) }
             }
         }
     }
 
-    /// VideoToolbox karesi doğrudan CGImage olur; yazılım çözücüsünün I420 karesinden gri (Y düzlemi) resim. WebRTC'nin
-    /// I420'si sınırlı aralıklıdır (16–235): gri resim tam aralığa açılır (`VideoRange.expandLuma`), telefon araması
-    /// VideoToolbox karesiyle ve dosyadaki kareyle aynı parlaklığı görür.
-    public static func image(from buffer: RTCVideoFrameBuffer) -> CGImage? {
+    /// VideoToolbox karesi doğrudan CGImage olur (aralığı piksel biçiminden: 420v sınırlı, 420f tam); yazılım çözücüsünün
+    /// I420 karesinden gri (Y düzlemi) resim. I420 aralık bildirmez: sınırlı aralıklıysa (16–235) gri resim tam aralığa
+    /// açılır (`VideoRange.expandLuma`), tam aralıklı ölçülen akış (`XboxLumaRange`, #1385) olduğu gibi okunur; telefon
+    /// araması VideoToolbox karesiyle ve dosyadaki kareyle aynı parlaklığı görür. Kare biçimi telefon aramasının durum
+    /// satırına (`XboxFrameFormat`).
+    public static func image(from buffer: RTCVideoFrameBuffer, range: XboxLumaRange? = nil) -> CGImage? {
         if let pixel = buffer as? RTCCVPixelBuffer {
+            let pb = pixel.pixelBuffer
+            let planes = CVPixelBufferGetPlaneCount(pb)
+            let strides = planes == 0 ? [CVPixelBufferGetBytesPerRow(pb)] : (0..<planes).map { CVPixelBufferGetBytesPerRowOfPlane(pb, $0) }
+            XboxFrameFormat.update(XboxFrameFormat.pixelBuffer(fourCC: CVPixelBufferGetPixelFormatType(pb), width: CVPixelBufferGetWidth(pb),
+                                                               height: CVPixelBufferGetHeight(pb), strides: strides))
             var image: CGImage?
-            VTCreateCGImageFromCVPixelBuffer(pixel.pixelBuffer, options: nil, imageOut: &image)
+            VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &image)
             return image
         }
         let i420 = buffer.toI420()
         let width = Int(i420.width), height = Int(i420.height), stride = Int(i420.strideY)
         var data = Data(bytes: i420.dataY, count: stride * height)
-        VideoRange.expandLuma(&data)
+        data.withUnsafeBytes { range?.observe($0, width: width, height: height, stride: stride) }
+        let full = range?.full ?? false
+        XboxFrameFormat.update(XboxFrameFormat.i420(width: width, height: height, strideY: stride, strideU: Int(i420.strideU),
+                                                    strideV: Int(i420.strideV), full: full))
+        if !full { VideoRange.expandLuma(&data) }
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: stride,
                        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
